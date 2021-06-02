@@ -1,585 +1,1072 @@
 # Copyright 2020 The SODA Authors.
-# All Rights Reserved.
 #
-#    Licensed under the Apache License, Version 2.0 (the "License"); you may
-#    not use this file except in compliance with the License. You may obtain
-#    a copy of the License at
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
 #
-#         http://www.apache.org/licenses/LICENSE-2.0
+#     http://www.apache.org/licenses/LICENSE-2.0
 #
-#    Unless required by applicable law or agreed to in writing, software
-#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
-#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
-#    License for the specific language governing permissions and limitations
-#    under the License.
-import time
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+import sys
+from unittest import TestCase, mock
 
 import paramiko
-import six
-from oslo_log import log as logging
-from oslo_utils import units
 
-from delfin import exception, utils
-from delfin.common import constants, alert_util
+sys.modules['delfin.cryptor'] = mock.Mock()
+from delfin import context
+from delfin.drivers.ibm.storwize_svc.ssh_handler import SSHHandler
+from delfin.drivers.ibm.storwize_svc.storwize_svc import StorwizeSVCDriver
 from delfin.drivers.utils.ssh_client import SSHPool
 
-LOG = logging.getLogger(__name__)
+
+class Request:
+    def __init__(self):
+        self.environ = {'delfin.context': context.RequestContext()}
+        pass
 
 
-class SSHHandler(object):
-    OID_ERR_ID = '1.3.6.1.4.1.2.6.190.4.3'
-    OID_SEQ_NUMBER = '1.3.6.1.4.1.2.6.190.4.9'
-    OID_LAST_TIME = '1.3.6.1.4.1.2.6.190.4.10'
-    OID_OBJ_TYPE = '1.3.6.1.4.1.2.6.190.4.11'
-    OID_OBJ_NAME = '1.3.6.1.4.1.2.6.190.4.17'
-    OID_SEVERITY = '1.3.6.1.6.3.1.1.4.1.0'
+UNSECURE_ALGORITHMS = {
+    "ciphers": [
+        "aes128-cbc",
+        "aes192-cbc",
+        "aes256-cbc",
+        "blowfish-cbc",
+        "3des-cbc"
+    ],
+    "macs": [
+        "hmac-sha1-96",
+        "hmac-md5",
+        "hmac-md5-96"
+    ],
+    "keys": [
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-dss"
+    ],
+    "kex": [
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group-exchange-sha1",
+        "diffie-hellman-group14-sha1",
+        "diffie-hellman-group1-sha1"
+    ]}
 
-    TRAP_SEVERITY_MAP = {
-        '1.3.6.1.4.1.2.6.190.1': constants.Severity.CRITICAL,
-        '1.3.6.1.4.1.2.6.190.2': constants.Severity.WARNING,
-        '1.3.6.1.4.1.2.6.190.3': constants.Severity.INFORMATIONAL,
+
+ACCESS_INFO = {
+    "storage_id": "12345",
+    "vendor": "hpe",
+    "model": "3par",
+    "rest": {
+        "host": "10.0.0.1",
+        "port": 8443,
+        "username": "user",
+        "password": "pass"
+    },
+    "ssh": {
+        "host": "110.143.132.231",
+        "port": 22,
+        "username": "user",
+        "password": "pass",
+        "pub_key": "ddddddddddddddddddddddddd"
     }
+}
 
-    SEVERITY_MAP = {"warning": "Warning",
-                    "informational": "Informational",
-                    "error": "Major"
-                    }
+system_info = """id 00000200A1207E1F
+name Cluster_192.168.70.125
+location local
+partnership
+total_mdisk_capacity 8.1TB
+space_in_mdisk_grps 8.1TB
+space_allocated_to_vdisks 5.06TB
+total_free_space 3.1TB
+total_vdiskcopy_capacity 5.51TB
+total_used_capacity 5.05TB
+total_overallocation 67
+total_vdisk_capacity 5.51TB
+total_allocated_extent_capacity 5.07TB
+statistics_status on
+statistics_frequency 5
+cluster_locale en_US
+time_zone 246 Asia/Shanghai
+code_level 7.4.0.11 (build 103.29.1609070000)
+console_IP 51.10.58.200:443
+id_alias 00000200A1007E1F
+gm_link_tolerance 300
+gm_inter_cluster_delay_simulation 0
+gm_intra_cluster_delay_simulation 0
+gm_max_host_delay 5
+email_reply
+email_contact
+email_contact_primary
+email_contact_alternate
+email_contact_location
+email_contact2
+email_contact2_primary
+email_contact2_alternate
+email_state stopped
+inventory_mail_interval 0
+cluster_ntp_IP_address
+cluster_isns_IP_address
+iscsi_auth_method none
+iscsi_chap_secret
+auth_service_configured no
+auth_service_enabled no
+auth_service_url
+auth_service_user_name
+auth_service_pwd_set no
+auth_service_cert_set no
+auth_service_type tip
+relationship_bandwidth_limit 25
+tier ssd
+tier_capacity 0.00MB
+tier_free_capacity 0.00MB
+tier enterprise
+tier_capacity 0.00MB
+tier_free_capacity 0.00MB
+tier nearline
+tier_capacity 8.13TB
+tier_free_capacity 3.06TB
+has_nas_key no
+layer storage
+rc_buffer_size 48
+compression_active no
+compression_virtual_capacity 0.00MB
+compression_compressed_capacity 0.00MB
+compression_uncompressed_capacity 0.00MB
+cache_prefetch on
+email_organization
+email_machine_address
+email_machine_city
+email_machine_state XX
+email_machine_zip
+email_machine_country
+total_drive_raw_capacity 10.92TB
+compression_destage_mode off
+local_fc_port_mask 1111111111111111111111111111111
+partner_fc_port_mask 11111111111111111111111111111
+high_temp_mode off
+topology standard
+topology_status
+rc_auth_method none
+vdisk_protection_time 15
+vdisk_protection_enabled no
+product_name IBM Storwize V7000
+max_replication_delay 0
+partnership_exclusion_threshold 315
+"""
 
-    DISK_PHYSICAL_TYPE = {
-        'fc': constants.DiskPhysicalType.FC,
-        'sas_direct': constants.DiskPhysicalType.SAS
+enclosure_info = """id:status:type:managed:IO_id:IO_group_name:product_MTM
+1:online:control:yes:0:io_grp0:2076-124:78N16G4:2:2:2:2:24:0:0
+"""
+
+pools_info = """id name      status mdisk_count vdisk_count capacity
+1  mdiskgrp0 online 1           101         8.13TB   1024        3.06TB
+"""
+
+pool_info = """id 1
+name mdiskgrp0
+status online
+mdisk_count 1
+vdisk_count 101
+capacity 8.13TB
+extent_size 1024
+free_capacity 3.06TB
+virtual_capacity 5.51TB
+used_capacity 5.05TB
+real_capacity 5.06TB
+overallocation 67
+warning 80
+easy_tier auto
+easy_tier_status balanced
+tier ssd
+tier_mdisk_count 0
+tier_capacity 0.00MB
+tier_free_capacity 0.00MB
+tier enterprise
+tier_mdisk_count 0
+tier_capacity 0.00MB
+tier_free_capacity 0.00MB
+tier nearline
+tier_mdisk_count 1
+tier_capacity 8.13TB
+tier_free_capacity 3.06TB
+compression_active no
+compression_virtual_capacity 0.00MB
+compression_compressed_capacity 0.00MB
+compression_uncompressed_capacity 0.00MB
+site_id
+site_name
+parent_mdisk_grp_id 1
+parent_mdisk_grp_name mdiskgrp0
+child_mdisk_grp_count 0
+child_mdisk_grp_capacity 0.00MB
+type parent
+encrypt no
+"""
+
+volumes_info = """id  name            IO_group_id IO_group_name status
+0   V7000LUN_Mig    0           io_grp0       online 1
+"""
+
+volume_info = """id:0
+name:V7000LUN_Mig
+IO_group_id:0
+IO_group_name:io_grp0
+status:online
+mdisk_grp_id:1
+mdisk_grp_name:mdiskgrp0
+capacity:50.00GB
+type:striped
+formatted:no
+mdisk_id:
+mdisk_name:
+FC_id:
+FC_name:
+RC_id:
+RC_name:
+vdisk_UID:60050768028401F87C00000000000000
+throttling:0
+preferred_node_id:3
+fast_write_state:empty
+cache:readwrite
+udid:
+fc_map_count:0
+sync_rate:50
+copy_count:1
+se_copy_count:0
+filesystem:
+mirror_write_priority:latency
+RC_change:no
+compressed_copy_count:0
+access_IO_group_count:1
+last_access_time:190531130236
+parent_mdisk_grp_id:1
+parent_mdisk_grp_name:mdiskgrp0
+
+copy_id:0
+status:online
+sync:yes
+primary:yes
+mdisk_grp_id:1
+mdisk_grp_name:mdiskgrp0
+type:striped
+mdisk_id:
+mdisk_name:
+fast_write_state:empty
+used_capacity:50.00GB
+real_capacity:50.00GB
+free_capacity:0.00MB
+overallocation:100
+autoexpand:
+warning:
+grainsize:
+se_copy:no
+easy_tier:on
+easy_tier_status:balanced
+tier:ssd
+tier_capacity:0.00MB
+tier:enterprise
+tier_capacity:0.00MB
+tier:nearline
+tier_capacity:50.00GB
+compressed_copy:no
+uncompressed_used_capacity:50.00GB
+parent_mdisk_grp_id:1
+parent_mdisk_grp_name:mdiskgrp0
+"""
+
+alerts_info = """sequence_number last_timestamp object_type object_id
+101             201111165750   node        3         node1
+"""
+
+alert_info = """sequence_number 101
+first_timestamp 201111165750
+first_timestamp_epoch 1605085070
+last_timestamp 201111165750
+last_timestamp_epoch 1605085070
+object_type node
+object_id 3
+object_name node1
+copy_id
+reporting_node_id 3
+reporting_node_name node1
+root_sequence_number
+event_count 1
+status message
+fixed no
+auto_fixed no
+notification_type warning
+event_id 980221
+event_id_text Error log cleared
+error_code
+error_code_text
+machine_type 2076124
+serial_number 78N16G4
+FRU None
+fixed_timestamp
+fixed_timestamp_epoch
+callhome_type none
+sense1 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense2 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense3 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense4 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense5 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense6 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense7 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+sense8 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+"""
+
+trap_info = {
+    '1.3.6.1.2.1.1.3.0': '0',
+    '1.3.6.1.6.3.1.1.4.1.0': '1.3.6.1.4.1.2.6.190.3',
+    '1.3.6.1.4.1.2.6.190.4.1': '# Machine Type = 2076124',
+    '1.3.6.1.4.1.2.6.190.4.2': '# Serial Number = 78N16G4',
+    '1.3.6.1.4.1.2.6.190.4.3': '# Error ID = 981004 : FC discovery occurred, '
+    'no configuration changes were detected',
+    '1.3.6.1.4.1.2.6.190.4.4': '# Error Code = ',
+    '1.3.6.1.4.1.2.6.190.4.5': '# System Version = 7.4.0.11 (build 103.29.'
+    '1609070000)',
+    '1.3.6.1.4.1.2.6.190.4.6': '# FRU = None ',
+    '1.3.6.1.4.1.2.6.190.4.7': '# System Name = Cluster_192.168.70.125',
+    '1.3.6.1.4.1.2.6.190.4.8': '# Node ID = 3',
+    '1.3.6.1.4.1.2.6.190.4.9': '# Error Sequence Number = 165',
+    '1.3.6.1.4.1.2.6.190.4.10': '# Timestamp = Tue Nov 10 09:08:27 2020',
+    '1.3.6.1.4.1.2.6.190.4.11': '# Object Type = cluster',
+    '1.3.6.1.4.1.2.6.190.4.12': '# Object ID = 0',
+    '1.3.6.1.4.1.2.6.190.4.17': '# Object Name = Cluster_192.168.70.125',
+    '1.3.6.1.4.1.2.6.190.4.15': '# Copy ID =  ',
+    '1.3.6.1.4.1.2.6.190.4.16': '# Machine Part Number = ',
+    '1.3.6.1.4.1.2.6.190.4.13': '# Additional Data (0 -> 63) = 01080000018A0',
+    '1.3.6.1.4.1.2.6.190.4.14': '# Additional Data (64 -> 127) = 00000000000',
+    'transport_address': '51.10.58.200',
+    'storage_id': '4992d7f5-4f73-4123-a27b-6e27889f3852'
+}
+
+storage_result = {
+    'name': 'Cluster_192.168.70.125',
+    'vendor': 'IBM',
+    'model': 'IBM Storwize V7000',
+    'status': 'normal',
+    'serial_number': '00000200A1207E1F',
+    'firmware_version': '7.4.0.11',
+    'location': 'local',
+    'total_capacity': 8961019766374,
+    'raw_capacity': 8906044184985,
+    'subscribed_capacity': 0,
+    'used_capacity': 5552533720268,
+    'free_capacity': 3408486046105
+}
+
+pool_result = [
+    {
+        'name': 'mdiskgrp0',
+        'storage_id': '12345',
+        'native_storage_pool_id': '1',
+        'description': '',
+        'status': 'normal',
+        'storage_type': 'block',
+        'subscribed_capacity': 6058309069045,
+        'total_capacity': 8939029533818,
+        'used_capacity': 5552533720268,
+        'free_capacity': 3364505580994
     }
+]
 
-    SECONDS_TO_MS = 1000
-    ALERT_NOT_FOUND_CODE = 'CMMVC8275E'
+volume_result = [
+    {
+        'description': '',
+        'status': 'normal',
+        'total_capacity': 53687091200,
+        'used_capacity': 53687091200,
+        'type': 'thick',
+        'free_capacity': 0,
+        'native_volume_id': '0',
+        'deduplicated': True,
+        'native_storage_pool_id': '1',
+        'wwn': '60050768028401F87C00000000000000',
+        'compressed': False,
+        'name': 'V7000LUN_Mig',
+        'storage_id': '12345'
+    }
+]
 
-    def __init__(self, **kwargs):
-        self.ssh_pool = SSHPool(**kwargs)
+alert_result = [
+    {
+        'type': 'EquipmentAlarm',
+        'location': 'node1',
+        'category': 'Fault',
+        'occur_time': 1605085070000,
+        'sequence_number': '101',
+        'resource_type': 'node',
+        'alert_name': 'Error log cleared',
+        'severity': 'warning',
+        'alert_id': '980221',
+        'description': 'Error log cleared'
+    }
+]
 
-    @staticmethod
-    def handle_split(split_str, split_char, arr_number):
-        split_value = ''
-        if split_str is not None and split_str != '':
-            tmp_value = split_str.split(split_char, 1)
-            if arr_number == 1 and len(tmp_value) > 1:
-                split_value = tmp_value[arr_number].strip()
-            elif arr_number == 0:
-                split_value = tmp_value[arr_number].strip()
-        return split_value
+trap_alert_result = {
+    'alert_id': '981004',
+    'type': 'EquipmentAlarm',
+    'severity': 'Informational',
+    'sequence_number': '165',
+    'description': 'FC discovery occurred, no configuration changes '
+                   'were detected',
+    'occur_time': 1604970507000,
+    'alert_name': 'FC discovery occurred, no configuration changes '
+                  'were detected',
+    'resource_type': 'cluster',
+    'location': 'Cluster_192.168.70.125',
+    'category': 'Fault'
+}
+get_all_controllers = """id controller_name
+16 controller13
+"""
+get_single_controller = """id 16
+controller_name controller13
+WWNN 2100340006260912
+mdisk_link_count 5
+max_mdisk_link_count 10
+degraded no
+vendor_id HUAWEI
+product_id_low XSG1
+product_id_high
+product_revision 4301
+ctrl_s/n
+allow_quorum yes
+fabric_type fc
+site_id
+site_name
+"""
+controller_result = [
+    {
+        'name': 'controller13',
+        'storage_id': '12345',
+        'native_controller_id': '16',
+        'status': 'normal',
+        'soft_version': 'HUAWEI_XSG1',
+        'location': 'controller13'
+    }
+]
+get_all_disks = """id name
+4 mdisk4
+"""
+get_single_disk = """id 4
+name mdisk4
+status offline
+mode managed
+mdisk_grp_id 1
+mdisk_grp_name Pool0_NBE
+capacity 2.0TB
+quorum_index
+block_size 512
+controller_name NBEPOC_target_Dorado5000V6
+ctrl_type 4
+ctrl_WWNN 210030E98EE1914C
+controller_id 41
+path_count 0
+max_path_count 0
+ctrl_LUN_# 0000000000000001
+UID 630e98e100e1914c1aa793ae0000001900000000000000000000000000000000
+preferred_WWPN
+active_WWPN
+fast_write_state empty
+raid_status
+raid_level
+redundancy
+strip_size
+spare_goal
+spare_protection_min
+balanced
+tier tier0_flash
+slow_write_priority
+fabric_type fc
+site_id
+site_name
+easy_tier_load medium
+encrypt no
+distributed no
+drive_class_id
+drive_count 0
+stripe_width 0
+rebuild_areas_total
+rebuild_areas_available
+rebuild_areas_goal
+dedupe no
+preferred_iscsi_port_id
+active_iscsi_port_id
+replacement_date
+"""
+disk_result = [
+    {
+        'name': 'mdisk4',
+        'storage_id': '12345',
+        'native_disk_id': '4',
+        'capacity': 2199023255552,
+        'status': 'offline',
+        'physical_type': 'fc',
+        'native_disk_group_id': 'Pool0_NBE',
+        'location': 'NBEPOC_target_Dorado5000V6_mdisk4'
+    }
+]
+get_all_fcports = """id fc_io_port_id
+0 1
+"""
+get_single_fcport = """id 0
+fc_io_port_id 1
+port_id 1
+type fc
+port_speed 8Gb
+node_id 1
+node_name node1
+WWPN 500507680140EF3E
+nportid 850600
+status active
+switch_WWPN 200650EB1A8A59B8
+fpma N/A
+vlanid N/A
+fcf_MAC N/A
+attachment switch
+cluster_use local_partner
+adapter_location 1
+adapter_port_id 1
+fabric_WWN 100050EB1A8A59B8
+ """
+get_iscsiport_1 = """id 1
+node_id 1
+node_name node1
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d7:5a:94
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover no
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    @staticmethod
-    def parse_alert(alert):
-        try:
-            alert_model = dict()
-            alert_name = SSHHandler.handle_split(alert.get(
-                SSHHandler.OID_ERR_ID), ':', 1)
-            error_info = SSHHandler.handle_split(alert.get(
-                SSHHandler.OID_ERR_ID), ':', 0)
-            alert_id = SSHHandler.handle_split(error_info, '=', 1)
-            severity = SSHHandler.TRAP_SEVERITY_MAP.get(
-                alert.get(SSHHandler.OID_SEVERITY),
-                constants.Severity.INFORMATIONAL
-            )
-            alert_model['alert_id'] = str(alert_id)
-            alert_model['alert_name'] = alert_name
-            alert_model['severity'] = severity
-            alert_model['category'] = constants.Category.FAULT
-            alert_model['type'] = constants.EventType.EQUIPMENT_ALARM
-            alert_model['sequence_number'] = SSHHandler. \
-                handle_split(alert.get(SSHHandler.OID_SEQ_NUMBER), '=', 1)
-            timestamp = SSHHandler. \
-                handle_split(alert.get(SSHHandler.OID_LAST_TIME), '=', 1)
-            time_type = '%a %b %d %H:%M:%S %Y'
-            occur_time = int(time.mktime(time.strptime(
-                timestamp,
-                time_type)))
-            alert_model['occur_time'] = int(occur_time * SSHHandler.
-                                            SECONDS_TO_MS)
-            alert_model['description'] = alert_name
-            alert_model['resource_type'] = SSHHandler.handle_split(
-                alert.get(SSHHandler.OID_OBJ_TYPE), '=', 1)
-            alert_model['location'] = SSHHandler.handle_split(alert.get(
-                SSHHandler.OID_OBJ_NAME), '=', 1)
-            return alert_model
-        except Exception as e:
-            LOG.error(e)
-            msg = ("Failed to build alert model as some attributes missing "
-                   "in alert message:%s.") % (six.text_type(e))
-            raise exception.InvalidResults(msg)
+id 1
+node_id 1
+node_name node1
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d7:5a:94
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover yes
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    def login(self):
-        try:
-            with self.ssh_pool.item() as ssh:
-                SSHHandler.do_exec('lssystem', ssh)
-        except Exception as e:
-            LOG.error("Failed to login ibm storwize_svc %s" %
-                      (six.text_type(e)))
-            raise e
+id 1
+node_id 2
+node_name node_165084
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d4:0c:f0
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover no
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    @staticmethod
-    def do_exec(command_str, ssh):
-        """Execute command"""
-        try:
-            utils.check_ssh_injection(command_str)
-            if command_str is not None and ssh is not None:
-                stdin, stdout, stderr = ssh.exec_command(command_str)
-                res, err = stdout.read(), stderr.read()
-                re = res if res else err
-                result = re.decode()
-        except paramiko.AuthenticationException as ae:
-            LOG.error('doexec Authentication error:{}'.format(ae))
-            raise exception.InvalidUsernameOrPassword()
-        except Exception as e:
-            err = six.text_type(e)
-            LOG.error('doexec InvalidUsernameOrPassword error')
-            if 'timed out' in err:
-                raise exception.SSHConnectTimeout()
-            elif 'No authentication methods available' in err \
-                    or 'Authentication failed' in err:
-                raise exception.InvalidUsernameOrPassword()
-            elif 'not a valid RSA private key file' in err:
-                raise exception.InvalidPrivateKey()
-            else:
-                raise exception.SSHException(err)
-        return result
+id 1
+node_id 2
+node_name node_165084
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d4:0c:f0
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover yes
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
+ """
+get_iscsiport_2 = """id 2
+node_id 1
+node_name node1
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d7:5a:94
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover no
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    def exec_ssh_command(self, command):
-        try:
-            with self.ssh_pool.item() as ssh:
-                ssh_info = SSHHandler.do_exec(command, ssh)
-            return ssh_info
-        except Exception as e:
-            msg = "Failed to ssh ibm storwize_svc %s: %s" % \
-                  (command, six.text_type(e))
-            raise exception.SSHException(msg)
+id 2
+node_id 1
+node_name node1
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d7:5a:94
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover yes
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    def change_capacity_to_bytes(self, unit):
-        unit = unit.upper()
-        if unit == 'TB':
-            result = units.Ti
-        elif unit == 'GB':
-            result = units.Gi
-        elif unit == 'MB':
-            result = units.Mi
-        elif unit == 'KB':
-            result = units.Ki
-        else:
-            result = 1
-        return int(result)
+id 2
+node_id 2
+node_name node_165084
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d4:0c:f0
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover no
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
 
-    def parse_string(self, value):
-        capacity = 0
-        if value:
-            if value.isdigit():
-                capacity = float(value)
-            else:
-                unit = value[-2:]
-                capacity = float(value[:-2]) * int(
-                    self.change_capacity_to_bytes(unit))
-        return capacity
+id 2
+node_id 2
+node_name node_165084
+IP_address
+mask
+gateway
+IP_address_6
+prefix_6
+gateway_6
+MAC 34:40:b5:d4:0c:f0
+duplex Full
+state unconfigured
+speed 1Gb/s
+failover yes
+mtu 1500
+link_state active
+host
+remote_copy 0
+host_6
+remote_copy_6 0
+remote_copy_status
+remote_copy_status_6
+vlan
+vlan_6
+adapter_location 0
+adapter_port_id 1
+dcbx_state
+lossless_iscsi
+lossless_iscsi6
+iscsi_priority_tag
+fcoe_priority_tag
+pfc_enabled_tags
+pfc_disabled_tags
+priority_group_0
+priority_group_1
+priority_group_2
+priority_group_3
+priority_group_4
+priority_group_5
+priority_group_6
+priority_group_7
+bandwidth_allocation
+storage
+storage_6
+ """
+port_result = [
+    {
+        'name': '0',
+        'storage_id': '12345',
+        'native_port_id': '0',
+        'location': 'node1_0',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'fc',
+        'max_speed': 8589934592,
+        'native_parent_id': 'node1',
+        'wwn': '500507680140EF3E'
+    }, {
+        'name': 'node1_1',
+        'storage_id': '12345',
+        'native_port_id': 'node1_1',
+        'location': 'node1_1',
+        'connection_status': 'connected',
+        'health_status': 'abnormal',
+        'type': 'eth',
+        'max_speed': 1073741824,
+        'native_parent_id': 'node1',
+        'mac_address': '34:40:b5:d7:5a:94',
+        'ipv4': '',
+        'ipv4_mask': '',
+        'ipv6': '',
+        'ipv6_mask': ''
+    }, {
+        'name': 'node_165084_1',
+        'storage_id': '12345',
+        'native_port_id': 'node_165084_1',
+        'location': 'node_165084_1',
+        'connection_status': 'connected',
+        'health_status': 'abnormal',
+        'type': 'eth',
+        'max_speed': 1073741824,
+        'native_parent_id': 'node_165084',
+        'mac_address': '34:40:b5:d4:0c:f0',
+        'ipv4': '',
+        'ipv4_mask': '',
+        'ipv6': '',
+        'ipv6_mask': ''
+    }, {
+        'name': 'node1_2',
+        'storage_id': '12345',
+        'native_port_id': 'node1_2',
+        'location': 'node1_2',
+        'connection_status': 'connected',
+        'health_status': 'abnormal',
+        'type': 'eth',
+        'max_speed': 1073741824,
+        'native_parent_id': 'node1',
+        'mac_address': '34:40:b5:d7:5a:94',
+        'ipv4': '',
+        'ipv4_mask': '',
+        'ipv6': '',
+        'ipv6_mask': ''
+    }, {
+        'name': 'node_165084_2',
+        'storage_id': '12345',
+        'native_port_id': 'node_165084_2',
+        'location': 'node_165084_2',
+        'connection_status': 'connected',
+        'health_status': 'abnormal',
+        'type': 'eth',
+        'max_speed': 1073741824,
+        'native_parent_id': 'node_165084',
+        'mac_address': '34:40:b5:d4:0c:f0',
+        'ipv4': '',
+        'ipv4_mask': '',
+        'ipv6': '',
+        'ipv6_mask': ''
+    }
+]
 
-    def get_storage(self):
-        try:
-            system_info = self.exec_ssh_command('lssystem')
-            storage_map = {}
-            self.handle_detail(system_info, storage_map, split=' ')
-            serial_number = storage_map.get('id')
-            status = 'normal' if storage_map.get('statistics_status') == 'on' \
-                else 'offline'
-            location = storage_map.get('location')
-            free_capacity = self.parse_string(storage_map.get(
-                'total_free_space'))
-            used_capacity = self.parse_string(storage_map.get(
-                'total_used_capacity'))
-            raw_capacity = self.parse_string(storage_map.get(
-                'total_mdisk_capacity'))
-            subscribed_capacity = self.parse_string(storage_map.get(
-                'virtual_capacity'))
-            firmware_version = ''
-            if storage_map.get('code_level') is not None:
-                firmware_version = storage_map.get('code_level').split(' ')[0]
-            s = {
-                'name': storage_map.get('name'),
-                'vendor': 'IBM',
-                'model': storage_map.get('product_name'),
-                'status': status,
-                'serial_number': serial_number,
-                'firmware_version': firmware_version,
-                'location': location,
-                'total_capacity': int(free_capacity + used_capacity),
-                'raw_capacity': int(raw_capacity),
-                'subscribed_capacity': int(subscribed_capacity),
-                'used_capacity': int(used_capacity),
-                'free_capacity': int(free_capacity)
-            }
-            return s
-        except exception.DelfinException as e:
-            err_msg = "Failed to get storage: %s" % (six.text_type(e.msg))
-            LOG.error(err_msg)
-            raise e
-        except Exception as err:
-            err_msg = "Failed to get storage: %s" % (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
 
-    def handle_detail(self, deltail_info, detail_map, split):
-        detail_arr = deltail_info.split('\n')
-        for detail in detail_arr:
-            if detail is not None and detail != '':
-                strinfo = detail.split(split, 1)
-                key = strinfo[0]
-                value = ''
-                if len(strinfo) > 1:
-                    value = strinfo[1]
-                detail_map[key] = value
+def create_driver():
 
-    def list_storage_pools(self, storage_id):
-        try:
-            pool_list = []
-            pool_info = self.exec_ssh_command('lsmdiskgrp')
-            pool_res = pool_info.split('\n')
-            for i in range(1, len(pool_res)):
-                if pool_res[i] is None or pool_res[i] == '':
-                    continue
+    SSHHandler.login = mock.Mock(
+        return_value={""})
 
-                pool_str = ' '.join(pool_res[i].split())
-                strinfo = pool_str.split(' ')
-                detail_command = 'lsmdiskgrp %s' % strinfo[0]
-                deltail_info = self.exec_ssh_command(detail_command)
-                pool_map = {}
-                self.handle_detail(deltail_info, pool_map, split=' ')
-                status = 'normal' if pool_map.get('status') == 'online' \
-                    else 'offline'
-                total_cap = self.parse_string(pool_map.get('capacity'))
-                free_cap = self.parse_string(pool_map.get('free_capacity'))
-                used_cap = self.parse_string(pool_map.get('used_capacity'))
-                subscribed_capacity = self.parse_string(pool_map.get(
-                    'virtual_capacity'))
-                p = {
-                    'name': pool_map.get('name'),
-                    'storage_id': storage_id,
-                    'native_storage_pool_id': pool_map.get('id'),
-                    'description': '',
-                    'status': status,
-                    'storage_type': constants.StorageType.BLOCK,
-                    'subscribed_capacity': int(subscribed_capacity),
-                    'total_capacity': int(total_cap),
-                    'used_capacity': int(used_cap),
-                    'free_capacity': int(free_cap)
-                }
-                pool_list.append(p)
+    return StorwizeSVCDriver(**ACCESS_INFO)
 
-            return pool_list
-        except exception.DelfinException as e:
-            err_msg = "Failed to get storage pool: %s" % (six.text_type(e))
-            LOG.error(err_msg)
-            raise e
-        except Exception as err:
-            err_msg = "Failed to get storage pool: %s" % (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
 
-    def list_volumes(self, storage_id):
-        try:
-            volume_list = []
-            volume_info = self.exec_ssh_command('lsvdisk')
-            volume_res = volume_info.split('\n')
-            for i in range(1, len(volume_res)):
-                if volume_res[i] is None or volume_res[i] == '':
-                    continue
-                volume_str = ' '.join(volume_res[i].split())
-                strinfo = volume_str.split(' ')
-                volume_name = strinfo[1]
-                detail_command = 'lsvdisk -delim : %s' % volume_name
-                deltail_info = self.exec_ssh_command(detail_command)
-                volume_map = {}
-                self.handle_detail(deltail_info, volume_map, split=':')
-                status = 'normal' if volume_map.get('status') == 'online' \
-                    else 'offline'
-                volume_type = 'thin' if volume_map.get('se_copy') == 'yes' \
-                    else 'thick'
-                total_capacity = self.parse_string(volume_map.get('capacity'))
-                free_capacity = self.parse_string(volume_map.
-                                                  get('free_capacity'))
-                used_capacity = self.parse_string(volume_map.
-                                                  get('used_capacity'))
-                compressed = True
-                deduplicated = True
-                if volume_map.get('compressed_copy') == 'no':
-                    compressed = False
-                if volume_map.get('deduplicated_copy') == 'no':
-                    deduplicated = False
+class TestStorwizeSvcStorageDriver(TestCase):
+    driver = create_driver()
 
-                v = {
-                    'name': volume_map.get('name'),
-                    'storage_id': storage_id,
-                    'description': '',
-                    'status': status,
-                    'native_volume_id': str(volume_map.get('id')),
-                    'native_storage_pool_id': volume_map.get('mdisk_grp_id'),
-                    'wwn': str(volume_map.get('vdisk_UID')),
-                    'type': volume_type,
-                    'total_capacity': int(total_capacity),
-                    'used_capacity': int(used_capacity),
-                    'free_capacity': int(free_capacity),
-                    'compressed': compressed,
-                    'deduplicated': deduplicated
-                }
-                volume_list.append(v)
+    def test_init(self):
+        SSHHandler.login = mock.Mock(
+            return_value={""})
+        StorwizeSVCDriver(**ACCESS_INFO)
 
-            return volume_list
-        except exception.DelfinException as e:
-            err_msg = "Failed to get storage volume: %s" % (six.text_type(e))
-            LOG.error(err_msg)
-            raise e
-        except Exception as err:
-            err_msg = "Failed to get storage volume: %s" % (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
+    def test_list_storage(self):
+        SSHPool.get = mock.Mock(
+            return_value={paramiko.SSHClient()})
+        SSHHandler.do_exec = mock.Mock(
+            side_effect=[system_info])
+        storage = self.driver.get_storage(context)
+        self.assertDictEqual(storage, storage_result)
 
-    def list_alerts(self, query_para):
-        try:
-            alert_list = []
-            alert_info = self.exec_ssh_command('lseventlog -monitoring yes '
-                                               '-message no')
-            alert_res = alert_info.split('\n')
-            for i in range(1, len(alert_res)):
-                if alert_res[i] is None or alert_res[i] == '':
-                    continue
-                alert_str = ' '.join(alert_res[i].split())
-                strinfo = alert_str.split(' ', 1)
-                detail_command = 'lseventlog %s' % strinfo[0]
-                deltail_info = self.exec_ssh_command(detail_command)
-                alert_map = {}
-                self.handle_detail(deltail_info, alert_map, split=' ')
-                occur_time = int(alert_map.get('last_timestamp_epoch')) * \
-                    self.SECONDS_TO_MS
-                if not alert_util.is_alert_in_time_range(query_para,
-                                                         occur_time):
-                    continue
-                alert_name = alert_map.get('event_id_text', '')
-                event_id = alert_map.get('event_id')
-                location = alert_map.get('object_name', '')
-                resource_type = alert_map.get('object_type', '')
-                severity = self.SEVERITY_MAP.get(alert_map.
-                                                 get('notification_type'))
-                if severity == 'Informational' or severity is None:
-                    continue
-                alert_model = {
-                    'alert_id': event_id,
-                    'alert_name': alert_name,
-                    'severity': severity,
-                    'category': constants.Category.FAULT,
-                    'type': 'EquipmentAlarm',
-                    'sequence_number': alert_map.get('sequence_number'),
-                    'occur_time': occur_time,
-                    'description': alert_name,
-                    'resource_type': resource_type,
-                    'location': location
-                }
-                alert_list.append(alert_model)
+    def test_list_storage_pools(self):
+        SSHPool.get = mock.Mock(
+            return_value={paramiko.SSHClient()})
+        SSHHandler.do_exec = mock.Mock(
+            side_effect=[pools_info, pool_info])
+        pool = self.driver.list_storage_pools(context)
+        self.assertDictEqual(pool[0], pool_result[0])
 
-            return alert_list
-        except exception.DelfinException as e:
-            err_msg = "Failed to get storage alert: %s" % (six.text_type(e))
-            LOG.error(err_msg)
-            raise e
-        except Exception as err:
-            err_msg = "Failed to get storage alert: %s" % (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
+    def test_list_volumes(self):
+        SSHPool.get = mock.Mock(
+            return_value={paramiko.SSHClient()})
+        SSHHandler.do_exec = mock.Mock(
+            side_effect=[volumes_info, volume_info])
+        volume = self.driver.list_volumes(context)
+        self.assertDictEqual(volume[0], volume_result[0])
 
-    def fix_alert(self, alert):
-        command_line = 'cheventlog -fix %s' % alert
-        result = self.exec_ssh_command(command_line)
-        if result:
-            if self.ALERT_NOT_FOUND_CODE not in result:
-                raise exception.InvalidResults(six.text_type(result))
-            LOG.warning("Alert %s doesn't exist.", alert)
+    def test_list_alerts(self):
+        query_para = {
+            "begin_time": 1605085070000,
+            "end_time": 1605085070000
+        }
+        SSHPool.get = mock.Mock(
+            return_value={paramiko.SSHClient()})
+        SSHHandler.do_exec = mock.Mock(
+            side_effect=[alerts_info, alert_info])
+        alert = self.driver.list_alerts(context, query_para)
+        self.assertEqual(alert[0].get('alert_id'),
+                         alert_result[0].get('alert_id'))
 
-    def list_controllers(self, storage_id):
-        try:
-            controller_list = []
-            control_info = self.exec_ssh_command('lscontroller')
-            control_res = control_info.split('\n')
-            for i in range(1, len(control_res)):
-                if control_res[i] is None or control_res[i] == '':
-                    continue
-                control_str = ' '.join(control_res[i].split())
-                str_info = control_str.split(' ')
-                control_id = str_info[0]
-                detail_command = 'lscontroller %s' % control_id
-                deltail_info = self.exec_ssh_command(detail_command)
-                control_map = {}
-                self.handle_detail(deltail_info, control_map, split=' ')
-                status = constants.ControllerStatus.NORMAL
-                if control_map.get('degraded') == 'yes':
-                    status = constants.ControllerStatus.OFFLINE
-                soft_version = '%s_%s' % (control_map.get('vendor_id'),
-                                          control_map.get('product_id_low'))
-                controller_result = {
-                    'name': control_map.get('controller_name'),
-                    'storage_id': storage_id,
-                    'native_controller_id': control_map.get('id'),
-                    'status': status,
-                    'soft_version': soft_version,
-                    'location': control_map.get('controller_name')
-                }
-                controller_list.append(controller_result)
-            return controller_list
-        except Exception as err:
-            err_msg = "Failed to get controller attributes from Storwize: %s"\
-                      % (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
+    def test_parse_alert(self):
+        alert = self.driver.parse_alert(context, trap_info)
+        trap_alert_result['occur_time'] = alert['occur_time']
+        self.assertEqual(alert, trap_alert_result)
 
-    def list_disks(self, storage_id):
-        try:
-            disk_list = []
-            disk_info = self.exec_ssh_command('lsmdisk')
-            disk_res = disk_info.split('\n')
-            for i in range(1, len(disk_res)):
-                if disk_res[i] is None or disk_res[i] == '':
-                    continue
-                control_str = ' '.join(disk_res[i].split())
-                str_info = control_str.split(' ')
-                disk_id = str_info[0]
-                detail_command = 'lsmdisk %s' % disk_id
-                deltail_info = self.exec_ssh_command(detail_command)
-                disk_map = {}
-                self.handle_detail(deltail_info, disk_map, split=' ')
-                status = constants.DiskStatus.NORMAL
-                if disk_map.get('status') == 'offline':
-                    status = constants.DiskStatus.OFFLINE
-                physical_type = SSHHandler.DISK_PHYSICAL_TYPE.get(
-                    disk_map.get('fabric_type'),
-                    constants.DiskPhysicalType.UNKNOWN)
-                location = '%s_%s' % (disk_map.get('controller_name'),
-                                      disk_map.get('name'))
-                disk_result = {
-                    'name': disk_map.get('name'),
-                    'storage_id': storage_id,
-                    'native_disk_id': disk_map.get('id'),
-                    'capacity': int(self.parse_string(
-                        disk_map.get('capacity'))),
-                    'status': status,
-                    'physical_type': physical_type,
-                    'native_disk_group_id': disk_map.get('mdisk_grp_name'),
-                    'location': location
-                }
-                disk_list.append(disk_result)
-            return disk_list
-        except Exception as err:
-            err_msg = "Failed to get disk attributes from Storwize: %s" % \
-                      (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
+    def test_clear_alert(self):
+        alert_id = 101
+        SSHPool.get = mock.Mock(
+            return_value={paramiko.SSHClient()})
+        SSHHandler.do_exec = mock.Mock(
+            side_effect=['CMMVC8275E'])
+        self.driver.clear_alert(context, alert_id)
+        with self.assertRaises(Exception) as exc:
+            SSHPool.get = mock.Mock(
+                return_value={paramiko.SSHClient()})
+            SSHHandler.do_exec = mock.Mock(
+                side_effect=['can not find alert'])
+            self.driver.clear_alert(context, alert_id)
+        self.assertIn('The results are invalid. can not find alert',
+                      str(exc.exception))
 
-    def get_fc_port(self, port_list, storage_id):
-        fc_info = self.exec_ssh_command('lsportfc')
-        fc_res = fc_info.split('\n')
-        for i in range(1, len(fc_res)):
-            if fc_res[i] is None or fc_res[i] == '':
-                continue
-            control_str = ' '.join(fc_res[i].split())
-            str_info = control_str.split(' ')
-            port_id = str_info[0]
-            detail_command = 'lsportfc %s' % port_id
-            deltail_info = self.exec_ssh_command(detail_command)
-            port_map = {}
-            self.handle_detail(deltail_info, port_map, split=' ')
-            status = constants.PortHealthStatus.NORMAL
-            conn_status = constants.PortConnectionStatus.CONNECTED
-            if port_map.get('status') != 'active':
-                status = constants.PortHealthStatus.ABNORMAL
-                conn_status = constants.PortConnectionStatus.DISCONNECTED
-            port_type = constants.PortType.FC
-            if port_map.get('type') == 'ethernet':
-                port_type = constants.PortType.ETH
-            location = '%s_%s' % (port_map.get('node_name'),
-                                  port_map.get('id'))
-            port_result = {
-                'name': port_map.get('id'),
-                'storage_id': storage_id,
-                'native_port_id': port_map.get('id'),
-                'location': location,
-                'connection_status': conn_status,
-                'health_status': status,
-                'type': port_type,
-                'max_speed':
-                    int(self.parse_string(port_map.get('port_speed'))),
-                'native_parent_id': port_map.get('node_name'),
-                'wwn': port_map.get('WWPN')
-            }
-            port_list.append(port_result)
+    @mock.patch.object(SSHHandler, 'do_exec')
+    @mock.patch.object(SSHPool, 'get')
+    def test_list_controllers(self, mock_ssh_get, mock_control):
+        mock_ssh_get.return_value = {paramiko.SSHClient()}
+        mock_control.side_effect = [get_all_controllers, get_single_controller]
+        controller = self.driver.list_controllers(context)
+        self.assertEqual(controller, controller_result)
 
-    def get_iscsi_port(self, port_list, storage_id):
-        for i in range(1, 3):
-            port_array = []
-            port_command = 'lsportip %s' % i
-            port_info = self.exec_ssh_command(port_command)
-            port_arr = port_info.split('\n')
-            port_map = {}
-            for detail in port_arr:
-                if detail is not None and detail != '':
-                    strinfo = detail.split(' ', 1)
-                    key = strinfo[0]
-                    value = ''
-                    if len(strinfo) > 1:
-                        value = strinfo[1]
-                    port_map[key] = value
-                else:
-                    if len(port_map) > 1:
-                        port_array.append(port_map)
-                        port_map = {}
-                        continue
-            for port in port_array:
-                if port.get('failover') == 'yes':
-                    continue
-                status = constants.PortHealthStatus.ABNORMAL
-                if port.get('state') == 'online':
-                    status = constants.PortHealthStatus.NORMAL
-                conn_status = constants.PortConnectionStatus.DISCONNECTED
-                if port.get('link_state') == 'active':
-                    conn_status = constants.PortConnectionStatus.CONNECTED
-                port_type = constants.PortType.ETH
-                location = '%s_%s' % (port.get('node_name'),
-                                      port.get('id'))
-                port_result = {
-                    'name': location,
-                    'storage_id': storage_id,
-                    'native_port_id': location,
-                    'location': location,
-                    'connection_status': conn_status,
-                    'health_status': status,
-                    'type': port_type,
-                    'max_speed': int(self.handle_port_bps(port.get('speed'))),
-                    'native_parent_id': port.get('node_name'),
-                    'mac_address': port.get('MAC'),
-                    'ipv4': port.get('IP_address'),
-                    'ipv4_mask': port.get('mask'),
-                    'ipv6': port.get('IP_address_6'),
-                    'ipv6_mask': port.get('mask')
-                }
-                port_list.append(port_result)
+    @mock.patch.object(SSHHandler, 'do_exec')
+    @mock.patch.object(SSHPool, 'get')
+    def test_list_disks(self, mock_ssh_get, mock_disk):
+        mock_ssh_get.return_value = {paramiko.SSHClient()}
+        mock_disk.side_effect = [get_all_disks, get_single_disk]
+        disk = self.driver.list_disks(context)
+        self.assertEqual(disk, disk_result)
 
-    def handle_port_bps(self, value):
-        speed = 0
-        if value:
-            if value.isdigit():
-                speed = float(value)
-            else:
-                unit = value[-4:-2]
-                speed = float(value[:-4]) * int(
-                    self.change_capacity_to_bytes(unit))
-        return speed
-
-    def list_ports(self, storage_id):
-        try:
-            port_list = []
-            self.get_fc_port(port_list, storage_id)
-            self.get_iscsi_port(port_list, storage_id)
-            return port_list
-        except Exception as err:
-            err_msg = "Failed to get ports attributes from Storwize: %s" % \
-                      (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
+    @mock.patch.object(SSHHandler, 'do_exec')
+    @mock.patch.object(SSHPool, 'get')
+    def test_list_ports(self, mock_ssh_get, mock_port):
+        mock_ssh_get.return_value = {paramiko.SSHClient()}
+        mock_port.side_effect = [get_all_fcports, get_single_fcport,
+                                 get_iscsiport_1, get_iscsiport_2]
+        port = self.driver.list_ports(context)
+        self.assertEqual(port, port_result)
