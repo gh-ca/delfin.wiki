@@ -1,1072 +1,567 @@
-# Copyright 2020 The SODA Authors.
+# Copyright 2021 The SODA Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
 # You may obtain a copy of the License at
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   http:#www.apache.org/licenses/LICENSE-2.0
 #
 # Unless required by applicable law or agreed to in writing, software
 # distributed under the License is distributed on an "AS IS" BASIS,
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import sys
-from unittest import TestCase, mock
+import six
+from oslo_log import log
+from oslo_utils import units
 
-import paramiko
+from delfin import exception
+from delfin.common import constants
+from delfin.drivers import driver
+from delfin.drivers.dell_emc.unity import rest_handler, alert_handler
+from delfin.drivers.dell_emc.unity.alert_handler import AlertHandler
 
-sys.modules['delfin.cryptor'] = mock.Mock()
-from delfin import context
-from delfin.drivers.ibm.storwize_svc.ssh_handler import SSHHandler
-from delfin.drivers.ibm.storwize_svc.storwize_svc import StorwizeSVCDriver
-from delfin.drivers.utils.ssh_client import SSHPool
+LOG = log.getLogger(__name__)
 
 
-class Request:
-    def __init__(self):
-        self.environ = {'delfin.context': context.RequestContext()}
+class UnityStorDriver(driver.StorageDriver):
+    """UnityStorDriver implement the DELL EMC Storage driver"""
+    HEALTH_OK = (5, 7)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.rest_handler = rest_handler.RestHandler(**kwargs)
+        self.rest_handler.login()
+
+    def reset_connection(self, context, **kwargs):
+        self.rest_handler.logout()
+        self.rest_handler.verify = kwargs.get('verify', False)
+        self.rest_handler.login()
+
+    def close_connection(self):
+        self.rest_handler.logout()
+
+    def get_storage(self, context):
+        system_info = self.rest_handler.get_storage()
+        capacity = self.rest_handler.get_capacity()
+        version_info = self.rest_handler.get_soft_version()
+        status = constants.StorageStatus.OFFLINE
+        if system_info is not None and capacity is not None:
+            system_entries = system_info.get('entries')
+            for system in system_entries:
+                content = system.get('content', {})
+                name = content.get('name')
+                model = content.get('model')
+                serial_number = content.get('serialNumber')
+                health_value = content.get('health').get('value')
+                if health_value in UnityStorDriver.HEALTH_OK:
+                    status = constants.StorageStatus.NORMAL
+                else:
+                    status = constants.StorageStatus.ABNORMAL
+                break
+            capacity_info = capacity.get('entries')
+            for per_capacity in capacity_info:
+                content = per_capacity.get('content', {})
+                free = content.get('sizeFree')
+                total = content.get('sizeTotal')
+                used = content.get('sizeUsed')
+                subs = content.get('sizeSubscribed')
+                break
+            soft_version = version_info.get('entries')
+            for soft_info in soft_version:
+                content = soft_info.get('content', {})
+                version = content.get('id')
+                break
+            system_result = {
+                'name': name,
+                'vendor': 'DELL EMC',
+                'model': model,
+                'status': status,
+                'serial_number': serial_number,
+                'firmware_version': version,
+                'location': '',
+                'subscribed_capacity': int(subs),
+                'total_capacity': int(total),
+                'raw_capacity': int(total),
+                'used_capacity': int(used),
+                'free_capacity': int(free)
+            }
+        return system_result
+
+    def list_storage_pools(self, context):
+        pool_info = self.rest_handler.get_all_pools()
+        pool_list = []
+        pool_type = constants.StorageType.UNIFIED
+        if pool_info is not None:
+            pool_entries = pool_info.get('entries')
+            for pool in pool_entries:
+                content = pool.get('content', {})
+                health_value = content.get('health').get('value')
+                if health_value in UnityStorDriver.HEALTH_OK:
+                    status = constants.StorageStatus.NORMAL
+                else:
+                    status = constants.StorageStatus.ABNORMAL
+                pool_result = {
+                    'name': content.get('name'),
+                    'storage_id': self.storage_id,
+                    'native_storage_pool_id': str(content.get('id')),
+                    'description': content.get('description'),
+                    'status': status,
+                    'storage_type': pool_type,
+                    'total_capacity': int(content.get('sizeTotal')),
+                    'subscribed_capacity': int(content.get('sizeSubscribed')),
+                    'used_capacity': int(content.get('sizeUsed')),
+                    'free_capacity': int(content.get('sizeFree'))
+                }
+                pool_list.append(pool_result)
+        return pool_list
+
+    def volume_handler(self, volumes, volume_list):
+        if volumes is not None:
+            vol_entries = volumes.get('entries')
+            for volume in vol_entries:
+                content = volume.get('content', {})
+                total = content.get('sizeTotal')
+                used = content.get('sizeAllocated')
+                vol_type = constants.VolumeType.THICK
+                if content.get('isThinEnabled') is True:
+                    vol_type = constants.VolumeType.THIN
+                health_value = content.get('health').get('value')
+                if health_value in UnityStorDriver.HEALTH_OK:
+                    status = constants.StorageStatus.NORMAL
+                else:
+                    status = constants.StorageStatus.ABNORMAL
+                volume_result = {
+                    'name': content.get('name'),
+                    'storage_id': self.storage_id,
+                    'description': content.get('description'),
+                    'status': status,
+                    'native_volume_id': str(content.get('id')),
+                    'native_storage_pool_id': content.get('pool').get('id'),
+                    'wwn': content.get('wwn'),
+                    'type': vol_type,
+                    'total_capacity': int(total),
+                    'used_capacity': int(used),
+                    'free_capacity': int(total - used)
+                }
+                volume_list.append(volume_result)
+
+    def list_volumes(self, context):
+        page_number = 1
+        volume_list = []
+        while True:
+            luns = self.rest_handler.get_all_luns(page_number)
+            if 'entries' not in luns:
+                break
+            if len(luns['entries']) < 1:
+                break
+            self.volume_handler(luns, volume_list)
+            page_number = page_number + 1
+
+        return volume_list
+
+    def list_alerts(self, context, query_para=None):
+        page_number = 1
+        alert_model_list = []
+        while True:
+            alert_list = self.rest_handler.get_all_alerts(page_number)
+            if 'entries' not in alert_list:
+                break
+            if len(alert_list['entries']) < 1:
+                break
+            alert_handler.AlertHandler() \
+                .parse_queried_alerts(alert_model_list, alert_list, query_para)
+            page_number = page_number + 1
+
+        return alert_model_list
+
+    def list_controllers(self, context):
+        try:
+            controller_list = []
+            controller_info = self.rest_handler.get_all_controllers()
+            if controller_info is not None:
+                pool_entries = controller_info.get('entries')
+                for pool in pool_entries:
+                    content = pool.get('content', {})
+                    health_value = content.get('health', {}).get('value')
+                    if health_value in UnityStorDriver.HEALTH_OK:
+                        status = constants.StorageStatus.NORMAL
+                    else:
+                        status = constants.StorageStatus.ABNORMAL
+                    controller_result = {
+                        'name': content.get('name'),
+                        'storage_id': self.storage_id,
+                        'native_controller_id': content.get('id'),
+                        'status': status,
+                        'location': content.get('slotNumber'),
+                        'memory_size':
+                            int(content.get('memorySize')) * units.Mi
+                    }
+                    controller_list.append(controller_result)
+            return controller_list
+        except Exception as err:
+            err_msg = "Failed to get controller metrics from Unity: %s" %\
+                      (six.text_type(err))
+            LOG.error(err_msg)
+            raise exception.InvalidResults(err_msg)
+
+    @staticmethod
+    def handle_port_ip(ip, result):
+        if ip is None:
+            ip = result
+        else:
+            ip = '%s;%s' % (ip, result)
+        return ip
+
+    def get_eth_ports(self, port_list):
+        ports = self.rest_handler.get_all_ethports()
+        ip_interfaces = self.rest_handler.get_port_interface()
+        if ports is not None:
+            port_entries = ports.get('entries')
+            for port in port_entries:
+                content = port.get('content', {})
+                health_value = content.get('health', {}).get('value')
+                if health_value in UnityStorDriver.HEALTH_OK:
+                    status = constants.StorageStatus.NORMAL
+                else:
+                    status = constants.StorageStatus.ABNORMAL
+                conn_status = constants.PortConnectionStatus.CONNECTED if \
+                    content.get('isLinkUp') is True \
+                    else constants.PortConnectionStatus.DISCONNECTED
+                ipv4 = None
+                ipv4_mask = None
+                ipv6 = None
+                ipv6_mask = None
+                for ip_info in ip_interfaces.get('entries'):
+                    ip_content = ip_info.get('content', {})
+                    if content.get('id') == ip_content.get(
+                            'ipPort').get('id'):
+                        if ip_content.get('ipProtocolVersion') == 4:
+                            ipv4 = UnityStorDriver.handle_port_ip(
+                                ipv4, ip_content.get('ipAddress'))
+                            ipv4_mask = UnityStorDriver.handle_port_ip(
+                                ipv4_mask, ip_content.get('netmask'))
+                        else:
+                            ipv6 = UnityStorDriver.handle_port_ip(
+                                ipv6, ip_content.get('ipAddress'))
+                            ipv6_mask = UnityStorDriver.handle_port_ip(
+                                ipv6_mask, ip_content.get('netmask'))
+                port_result = {
+                    'name': content.get('name'),
+                    'storage_id': self.storage_id,
+                    'native_port_id': content.get('id'),
+                    'location': content.get('name'),
+                    'connection_status': conn_status,
+                    'health_status': status,
+                    'type': constants.PortType.ETH,
+                    'logical_type': '',
+                    'max_speed': int(content.get('speed')) * units.Mi,
+                    'native_parent_id':
+                        content.get('storageProcessor').get('id'),
+                    'wwn': '',
+                    'mac_address': content.get('macAddress'),
+                    'ipv4': ipv4,
+                    'ipv4_mask': ipv4_mask,
+                    'ipv6': ipv6,
+                    'ipv6_mask': ipv6_mask
+                }
+                port_list.append(port_result)
+
+    def get_fc_port(self, port_list):
+        ports = self.rest_handler.get_all_fcports()
+        if ports is not None:
+            port_entries = ports.get('entries')
+            for port in port_entries:
+                content = port.get('content', {})
+                health_value = content.get('health', {}).get('value')
+                if health_value in UnityStorDriver.HEALTH_OK:
+                    status = constants.StorageStatus.NORMAL
+                else:
+                    status = constants.StorageStatus.ABNORMAL
+                conn_status = status
+                port_result = {
+                    'name': content.get('name'),
+                    'storage_id': self.storage_id,
+                    'native_port_id': content.get('id'),
+                    'location': content.get('slotNumber'),
+                    'connection_status': conn_status,
+                    'health_status': status,
+                    'type': constants.PortType.FC,
+                    'logical_type': '',
+                    'max_speed': int(content.get('currentSpeed')) * units.Gi,
+                    'native_parent_id':
+                        content.get('storageProcessor').get('id'),
+                    'wwn': content.get('wwn')
+                }
+                port_list.append(port_result)
+
+    def list_ports(self, context):
+        try:
+            port_list = []
+            self.get_eth_ports(port_list)
+            self.get_fc_port(port_list)
+            return port_list
+        except Exception as err:
+            err_msg = "Failed to get ports metrics from Unity: %s" % \
+                      (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def list_disks(self, context):
+        try:
+            disks = self.rest_handler.get_all_disks()
+            disk_list = []
+            if disks is not None:
+                disk_entries = disks.get('entries')
+                for disk in disk_entries:
+                    content = disk.get('content', {})
+                    health_value = content.get('health', {}).get('value')
+                    if health_value in UnityStorDriver.HEALTH_OK:
+                        status = constants.StorageStatus.NORMAL
+                    else:
+                        status = constants.StorageStatus.ABNORMAL
+                    disk_result = {
+                        'name': content.get('name'),
+                        'storage_id': self.storage_id,
+                        'native_disk_id': content.get('id'),
+                        'serial_number': content.get('emcSerialNumber'),
+                        'manufacturer': content.get('manufacturer'),
+                        'model': content.get('model'),
+                        'firmware': content.get('version'),
+                        'speed': int(content.get('rpm')),
+                        'capacity': int(content.get('size')),
+                        'status': status,
+                        'physical_type': constants.DiskPhysicalType.SAS,
+                        'logical_type': '',
+                        'native_disk_group_id':
+                            content.get('diskGroup').get('id'),
+                        'location': content.get('slotNumber')
+                    }
+                    disk_list.append(disk_result)
+            return disk_list
+
+        except Exception as err:
+            err_msg = "Failed to get disk metrics from Unity: %s" % \
+                      (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def list_filesystems(self, context):
+        try:
+            files = self.rest_handler.get_all_filesystems()
+            fs_list = []
+            if files is not None:
+                fs_entries = files.get('entries')
+                for file in fs_entries:
+                    content = file.get('content', {})
+                    health_value = content.get('health', {}).get('value')
+                    if health_value in UnityStorDriver.HEALTH_OK:
+                        status = constants.FilesystemStatus.NORMAL
+                    else:
+                        status = constants.FilesystemStatus.FAULTY
+                    fs_type = constants.VolumeType.THICK
+                    if content.get('isThinEnabled') is True:
+                        fs_type = constants.VolumeType.THIN
+                    fs = {
+                        'name': content.get('name'),
+                        'storage_id': self.storage_id,
+                        'native_filesystem_id': content.get('id'),
+                        'native_pool_id': content.get('pool').get('id'),
+                        'status': status,
+                        'type': fs_type,
+                        'total_capacity': int(content.get('sizeTotal')),
+                        'used_capacity': int(content.get('sizeAllocated')),
+                        'free_capacity': int(content.get('sizeTotal')) - int(
+                            content.get('sizeAllocated')),
+                        'worm': constants.WORMType.NON_WORM
+                    }
+                    fs_list.append(fs)
+            return fs_list
+        except Exception as err:
+            err_msg = "Failed to get filesystem metrics from Unity: %s"\
+                      % (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def list_qtrees(self, context):
+        try:
+            qts = self.rest_handler.get_all_qtrees()
+            qt_list = []
+            if qts is not None:
+                qts_entries = qts.get('entries')
+                for qtree in qts_entries:
+                    content = qtree.get('content', {})
+                    path = '/%s%s' % (content.get('filesystem').get('id'),
+                                      content.get('path'))
+                    qt = {
+                        'name': content.get('id'),
+                        'storage_id': self.storage_id,
+                        'native_qtree_id': content.get('id'),
+                        'native_filesystem_id':
+                            content.get('filesystem').get('id'),
+                        'path': path
+                    }
+                    qt_list.append(qt)
+            return qt_list
+        except Exception as err:
+            err_msg = "Failed to get qtree metrics from Unity: %s"\
+                      % (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def get_share(self, share_list, protocol):
+        try:
+            if protocol == 'cifs':
+                shares = self.rest_handler.get_all_cifsshares()
+                protocol = constants.ShareProtocol.CIFS
+            else:
+                shares = self.rest_handler.get_all_nfsshares()
+                protocol = constants.ShareProtocol.NFS
+            if shares is not None:
+                filesystems = self.rest_handler.get_all_filesystems()
+                share_entries = shares.get('entries')
+                for share in share_entries:
+                    content = share.get('content', {})
+                    file_entries = filesystems.get('entries')
+                    file_name = ''
+                    for file in file_entries:
+                        file_content = file.get('content', {})
+                        if file_content.get('id') == content.get(
+                                'filesystem', {}).get('id'):
+                            file_name = file_content.get('name')
+                            break
+                    path = '/%s%s' % (file_name, content.get('path'))
+                    fs = {
+                        'name': content.get('name'),
+                        'storage_id': self.storage_id,
+                        'native_share_id': content.get('id'),
+                        'native_filesystem_id':
+                            content.get('filesystem').get('id'),
+                        'path': path,
+                        'protocol': protocol
+                    }
+                    share_list.append(fs)
+        except Exception as err:
+            err_msg = "Failed to get share metrics from Unity: %s"\
+                      % (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def list_shares(self, context):
+        try:
+            share_list = []
+            self.get_share(share_list, 'cifs')
+            self.get_share(share_list, 'nfs')
+            return share_list
+        except Exception as err:
+            err_msg = "Failed to get shares metrics from Unity: %s"\
+                      % (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def get_tree_quotas(self, quotas_list):
+        quota_configs = self.rest_handler.get_quota_configs()
+        qts = self.rest_handler.get_all_qtrees()
+        if qts is None:
+            return
+        qt_entries = qts.get('entries')
+        conf_entries = quota_configs.get('entries')
+        for quota in qt_entries:
+            capacity_hard_limit = 0
+            capacity_soft_limit = 0
+            file_hard_limit = 0
+            file_soft_limit = 0
+            limit_type = 'block'
+            content = quota.get('content', {})
+            for conf in conf_entries:
+                conf_content = conf.get('content', {})
+                if conf_content.get('id') == content.get(
+                        'quotaConfig').get('id'):
+                    if int(conf_content.get('quotaPolicy')) == 0:
+                        limit_type = 'file'
+                    break
+            if limit_type == 'file':
+                file_hard_limit = content.get('hardLimit')
+                file_soft_limit = content.get('softLimit')
+            else:
+                capacity_hard_limit = content.get('hardLimit')
+                capacity_soft_limit = content.get('softLimit')
+            qt = {
+                "native_quota_id": content.get('id'),
+                "type": constants.QuotaType.TREE,
+                "storage_id": self.storage_id,
+                "native_filesystem_id":
+                    content.get('filesystem').get('id'),
+                "native_qtree_id": content.get('id'),
+                "capacity_hard_limit": capacity_hard_limit,
+                "capacity_soft_limit": capacity_soft_limit,
+                "file_hard_limit": file_hard_limit,
+                "file_soft_limit": file_soft_limit,
+                "used_capacity": int(content.get('sizeUsed'))
+            }
+            quotas_list.append(qt)
+
+    def get_user_quotas(self, quotas_list):
+        quota_configs = self.rest_handler.get_quota_configs()
+        user_qts = self.rest_handler.get_all_userquotas()
+        if user_qts is None:
+            return
+        conf_entries = quota_configs.get('entries')
+        user_entries = user_qts.get('entries')
+        for user_quota in user_entries:
+            capacity_hard_limit = 0
+            capacity_soft_limit = 0
+            file_hard_limit = 0
+            file_soft_limit = 0
+            limit_type = 'block'
+            content = user_quota.get('content', {})
+            if content.get('treeQuota'):
+                for conf in conf_entries:
+                    conf_content = conf.get('content', {})
+                    if conf_content.get('treeQuota').get('id')\
+                            == content.get('treeQuota').get('id'):
+                        if int(conf_content.get('quotaPolicy')) == 0:
+                            limit_type = 'file'
+                        break
+            if limit_type == 'file':
+                file_hard_limit = content.get('hardLimit')
+                file_soft_limit = content.get('softLimit')
+            else:
+                capacity_hard_limit = content.get('hardLimit')
+                capacity_soft_limit = content.get('softLimit')
+            qt = {
+                "native_quota_id": content.get('id'),
+                "type": constants.QuotaType.USER,
+                "storage_id": self.storage_id,
+                "native_filesystem_id":
+                    content.get('filesystem').get('id'),
+                "native_qtree_id": content.get('id'),
+                "capacity_hard_limit": capacity_hard_limit,
+                "capacity_soft_limit": capacity_soft_limit,
+                "file_hard_limit": file_hard_limit,
+                "file_soft_limit": file_soft_limit,
+                "used_capacity": int(content.get('sizeUsed'))
+            }
+            quotas_list.append(qt)
+
+    def list_quotas(self, context):
+        try:
+            quotas_list = []
+            self.get_tree_quotas(quotas_list)
+            self.get_user_quotas(quotas_list)
+            return quotas_list
+        except Exception as err:
+            err_msg = "Failed to get quotas metrics from Unity: %s"\
+                      % (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def add_trap_config(self, context, trap_config):
         pass
 
+    def remove_trap_config(self, context, trap_config):
+        pass
 
-UNSECURE_ALGORITHMS = {
-    "ciphers": [
-        "aes128-cbc",
-        "aes192-cbc",
-        "aes256-cbc",
-        "blowfish-cbc",
-        "3des-cbc"
-    ],
-    "macs": [
-        "hmac-sha1-96",
-        "hmac-md5",
-        "hmac-md5-96"
-    ],
-    "keys": [
-        "ecdsa-sha2-nistp256",
-        "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
-        "ssh-dss"
-    ],
-    "kex": [
-        "diffie-hellman-group14-sha256",
-        "diffie-hellman-group-exchange-sha1",
-        "diffie-hellman-group14-sha1",
-        "diffie-hellman-group1-sha1"
-    ]}
+    @staticmethod
+    def parse_alert(context, alert):
+        return AlertHandler.parse_alert(context, alert)
 
+    def clear_alert(self, context, alert):
+        return self.rest_handler.remove_alert(alert)
 
-ACCESS_INFO = {
-    "storage_id": "12345",
-    "vendor": "hpe",
-    "model": "3par",
-    "rest": {
-        "host": "10.0.0.1",
-        "port": 8443,
-        "username": "user",
-        "password": "pass"
-    },
-    "ssh": {
-        "host": "110.143.132.231",
-        "port": 22,
-        "username": "user",
-        "password": "pass",
-        "pub_key": "ddddddddddddddddddddddddd"
-    }
-}
-
-system_info = """id 00000200A1207E1F
-name Cluster_192.168.70.125
-location local
-partnership
-total_mdisk_capacity 8.1TB
-space_in_mdisk_grps 8.1TB
-space_allocated_to_vdisks 5.06TB
-total_free_space 3.1TB
-total_vdiskcopy_capacity 5.51TB
-total_used_capacity 5.05TB
-total_overallocation 67
-total_vdisk_capacity 5.51TB
-total_allocated_extent_capacity 5.07TB
-statistics_status on
-statistics_frequency 5
-cluster_locale en_US
-time_zone 246 Asia/Shanghai
-code_level 7.4.0.11 (build 103.29.1609070000)
-console_IP 51.10.58.200:443
-id_alias 00000200A1007E1F
-gm_link_tolerance 300
-gm_inter_cluster_delay_simulation 0
-gm_intra_cluster_delay_simulation 0
-gm_max_host_delay 5
-email_reply
-email_contact
-email_contact_primary
-email_contact_alternate
-email_contact_location
-email_contact2
-email_contact2_primary
-email_contact2_alternate
-email_state stopped
-inventory_mail_interval 0
-cluster_ntp_IP_address
-cluster_isns_IP_address
-iscsi_auth_method none
-iscsi_chap_secret
-auth_service_configured no
-auth_service_enabled no
-auth_service_url
-auth_service_user_name
-auth_service_pwd_set no
-auth_service_cert_set no
-auth_service_type tip
-relationship_bandwidth_limit 25
-tier ssd
-tier_capacity 0.00MB
-tier_free_capacity 0.00MB
-tier enterprise
-tier_capacity 0.00MB
-tier_free_capacity 0.00MB
-tier nearline
-tier_capacity 8.13TB
-tier_free_capacity 3.06TB
-has_nas_key no
-layer storage
-rc_buffer_size 48
-compression_active no
-compression_virtual_capacity 0.00MB
-compression_compressed_capacity 0.00MB
-compression_uncompressed_capacity 0.00MB
-cache_prefetch on
-email_organization
-email_machine_address
-email_machine_city
-email_machine_state XX
-email_machine_zip
-email_machine_country
-total_drive_raw_capacity 10.92TB
-compression_destage_mode off
-local_fc_port_mask 1111111111111111111111111111111
-partner_fc_port_mask 11111111111111111111111111111
-high_temp_mode off
-topology standard
-topology_status
-rc_auth_method none
-vdisk_protection_time 15
-vdisk_protection_enabled no
-product_name IBM Storwize V7000
-max_replication_delay 0
-partnership_exclusion_threshold 315
-"""
-
-enclosure_info = """id:status:type:managed:IO_id:IO_group_name:product_MTM
-1:online:control:yes:0:io_grp0:2076-124:78N16G4:2:2:2:2:24:0:0
-"""
-
-pools_info = """id name      status mdisk_count vdisk_count capacity
-1  mdiskgrp0 online 1           101         8.13TB   1024        3.06TB
-"""
-
-pool_info = """id 1
-name mdiskgrp0
-status online
-mdisk_count 1
-vdisk_count 101
-capacity 8.13TB
-extent_size 1024
-free_capacity 3.06TB
-virtual_capacity 5.51TB
-used_capacity 5.05TB
-real_capacity 5.06TB
-overallocation 67
-warning 80
-easy_tier auto
-easy_tier_status balanced
-tier ssd
-tier_mdisk_count 0
-tier_capacity 0.00MB
-tier_free_capacity 0.00MB
-tier enterprise
-tier_mdisk_count 0
-tier_capacity 0.00MB
-tier_free_capacity 0.00MB
-tier nearline
-tier_mdisk_count 1
-tier_capacity 8.13TB
-tier_free_capacity 3.06TB
-compression_active no
-compression_virtual_capacity 0.00MB
-compression_compressed_capacity 0.00MB
-compression_uncompressed_capacity 0.00MB
-site_id
-site_name
-parent_mdisk_grp_id 1
-parent_mdisk_grp_name mdiskgrp0
-child_mdisk_grp_count 0
-child_mdisk_grp_capacity 0.00MB
-type parent
-encrypt no
-"""
-
-volumes_info = """id  name            IO_group_id IO_group_name status
-0   V7000LUN_Mig    0           io_grp0       online 1
-"""
-
-volume_info = """id:0
-name:V7000LUN_Mig
-IO_group_id:0
-IO_group_name:io_grp0
-status:online
-mdisk_grp_id:1
-mdisk_grp_name:mdiskgrp0
-capacity:50.00GB
-type:striped
-formatted:no
-mdisk_id:
-mdisk_name:
-FC_id:
-FC_name:
-RC_id:
-RC_name:
-vdisk_UID:60050768028401F87C00000000000000
-throttling:0
-preferred_node_id:3
-fast_write_state:empty
-cache:readwrite
-udid:
-fc_map_count:0
-sync_rate:50
-copy_count:1
-se_copy_count:0
-filesystem:
-mirror_write_priority:latency
-RC_change:no
-compressed_copy_count:0
-access_IO_group_count:1
-last_access_time:190531130236
-parent_mdisk_grp_id:1
-parent_mdisk_grp_name:mdiskgrp0
-
-copy_id:0
-status:online
-sync:yes
-primary:yes
-mdisk_grp_id:1
-mdisk_grp_name:mdiskgrp0
-type:striped
-mdisk_id:
-mdisk_name:
-fast_write_state:empty
-used_capacity:50.00GB
-real_capacity:50.00GB
-free_capacity:0.00MB
-overallocation:100
-autoexpand:
-warning:
-grainsize:
-se_copy:no
-easy_tier:on
-easy_tier_status:balanced
-tier:ssd
-tier_capacity:0.00MB
-tier:enterprise
-tier_capacity:0.00MB
-tier:nearline
-tier_capacity:50.00GB
-compressed_copy:no
-uncompressed_used_capacity:50.00GB
-parent_mdisk_grp_id:1
-parent_mdisk_grp_name:mdiskgrp0
-"""
-
-alerts_info = """sequence_number last_timestamp object_type object_id
-101             201111165750   node        3         node1
-"""
-
-alert_info = """sequence_number 101
-first_timestamp 201111165750
-first_timestamp_epoch 1605085070
-last_timestamp 201111165750
-last_timestamp_epoch 1605085070
-object_type node
-object_id 3
-object_name node1
-copy_id
-reporting_node_id 3
-reporting_node_name node1
-root_sequence_number
-event_count 1
-status message
-fixed no
-auto_fixed no
-notification_type warning
-event_id 980221
-event_id_text Error log cleared
-error_code
-error_code_text
-machine_type 2076124
-serial_number 78N16G4
-FRU None
-fixed_timestamp
-fixed_timestamp_epoch
-callhome_type none
-sense1 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense2 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense3 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense4 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense5 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense6 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense7 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-sense8 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
-"""
-
-trap_info = {
-    '1.3.6.1.2.1.1.3.0': '0',
-    '1.3.6.1.6.3.1.1.4.1.0': '1.3.6.1.4.1.2.6.190.3',
-    '1.3.6.1.4.1.2.6.190.4.1': '# Machine Type = 2076124',
-    '1.3.6.1.4.1.2.6.190.4.2': '# Serial Number = 78N16G4',
-    '1.3.6.1.4.1.2.6.190.4.3': '# Error ID = 981004 : FC discovery occurred, '
-    'no configuration changes were detected',
-    '1.3.6.1.4.1.2.6.190.4.4': '# Error Code = ',
-    '1.3.6.1.4.1.2.6.190.4.5': '# System Version = 7.4.0.11 (build 103.29.'
-    '1609070000)',
-    '1.3.6.1.4.1.2.6.190.4.6': '# FRU = None ',
-    '1.3.6.1.4.1.2.6.190.4.7': '# System Name = Cluster_192.168.70.125',
-    '1.3.6.1.4.1.2.6.190.4.8': '# Node ID = 3',
-    '1.3.6.1.4.1.2.6.190.4.9': '# Error Sequence Number = 165',
-    '1.3.6.1.4.1.2.6.190.4.10': '# Timestamp = Tue Nov 10 09:08:27 2020',
-    '1.3.6.1.4.1.2.6.190.4.11': '# Object Type = cluster',
-    '1.3.6.1.4.1.2.6.190.4.12': '# Object ID = 0',
-    '1.3.6.1.4.1.2.6.190.4.17': '# Object Name = Cluster_192.168.70.125',
-    '1.3.6.1.4.1.2.6.190.4.15': '# Copy ID =  ',
-    '1.3.6.1.4.1.2.6.190.4.16': '# Machine Part Number = ',
-    '1.3.6.1.4.1.2.6.190.4.13': '# Additional Data (0 -> 63) = 01080000018A0',
-    '1.3.6.1.4.1.2.6.190.4.14': '# Additional Data (64 -> 127) = 00000000000',
-    'transport_address': '51.10.58.200',
-    'storage_id': '4992d7f5-4f73-4123-a27b-6e27889f3852'
-}
-
-storage_result = {
-    'name': 'Cluster_192.168.70.125',
-    'vendor': 'IBM',
-    'model': 'IBM Storwize V7000',
-    'status': 'normal',
-    'serial_number': '00000200A1207E1F',
-    'firmware_version': '7.4.0.11',
-    'location': 'local',
-    'total_capacity': 8961019766374,
-    'raw_capacity': 8906044184985,
-    'subscribed_capacity': 0,
-    'used_capacity': 5552533720268,
-    'free_capacity': 3408486046105
-}
-
-pool_result = [
-    {
-        'name': 'mdiskgrp0',
-        'storage_id': '12345',
-        'native_storage_pool_id': '1',
-        'description': '',
-        'status': 'normal',
-        'storage_type': 'block',
-        'subscribed_capacity': 6058309069045,
-        'total_capacity': 8939029533818,
-        'used_capacity': 5552533720268,
-        'free_capacity': 3364505580994
-    }
-]
-
-volume_result = [
-    {
-        'description': '',
-        'status': 'normal',
-        'total_capacity': 53687091200,
-        'used_capacity': 53687091200,
-        'type': 'thick',
-        'free_capacity': 0,
-        'native_volume_id': '0',
-        'deduplicated': True,
-        'native_storage_pool_id': '1',
-        'wwn': '60050768028401F87C00000000000000',
-        'compressed': False,
-        'name': 'V7000LUN_Mig',
-        'storage_id': '12345'
-    }
-]
-
-alert_result = [
-    {
-        'type': 'EquipmentAlarm',
-        'location': 'node1',
-        'category': 'Fault',
-        'occur_time': 1605085070000,
-        'sequence_number': '101',
-        'resource_type': 'node',
-        'alert_name': 'Error log cleared',
-        'severity': 'warning',
-        'alert_id': '980221',
-        'description': 'Error log cleared'
-    }
-]
-
-trap_alert_result = {
-    'alert_id': '981004',
-    'type': 'EquipmentAlarm',
-    'severity': 'Informational',
-    'sequence_number': '165',
-    'description': 'FC discovery occurred, no configuration changes '
-                   'were detected',
-    'occur_time': 1604970507000,
-    'alert_name': 'FC discovery occurred, no configuration changes '
-                  'were detected',
-    'resource_type': 'cluster',
-    'location': 'Cluster_192.168.70.125',
-    'category': 'Fault'
-}
-get_all_controllers = """id controller_name
-16 controller13
-"""
-get_single_controller = """id 16
-controller_name controller13
-WWNN 2100340006260912
-mdisk_link_count 5
-max_mdisk_link_count 10
-degraded no
-vendor_id HUAWEI
-product_id_low XSG1
-product_id_high
-product_revision 4301
-ctrl_s/n
-allow_quorum yes
-fabric_type fc
-site_id
-site_name
-"""
-controller_result = [
-    {
-        'name': 'controller13',
-        'storage_id': '12345',
-        'native_controller_id': '16',
-        'status': 'normal',
-        'soft_version': 'HUAWEI_XSG1',
-        'location': 'controller13'
-    }
-]
-get_all_disks = """id name
-4 mdisk4
-"""
-get_single_disk = """id 4
-name mdisk4
-status offline
-mode managed
-mdisk_grp_id 1
-mdisk_grp_name Pool0_NBE
-capacity 2.0TB
-quorum_index
-block_size 512
-controller_name NBEPOC_target_Dorado5000V6
-ctrl_type 4
-ctrl_WWNN 210030E98EE1914C
-controller_id 41
-path_count 0
-max_path_count 0
-ctrl_LUN_# 0000000000000001
-UID 630e98e100e1914c1aa793ae0000001900000000000000000000000000000000
-preferred_WWPN
-active_WWPN
-fast_write_state empty
-raid_status
-raid_level
-redundancy
-strip_size
-spare_goal
-spare_protection_min
-balanced
-tier tier0_flash
-slow_write_priority
-fabric_type fc
-site_id
-site_name
-easy_tier_load medium
-encrypt no
-distributed no
-drive_class_id
-drive_count 0
-stripe_width 0
-rebuild_areas_total
-rebuild_areas_available
-rebuild_areas_goal
-dedupe no
-preferred_iscsi_port_id
-active_iscsi_port_id
-replacement_date
-"""
-disk_result = [
-    {
-        'name': 'mdisk4',
-        'storage_id': '12345',
-        'native_disk_id': '4',
-        'capacity': 2199023255552,
-        'status': 'offline',
-        'physical_type': 'fc',
-        'native_disk_group_id': 'Pool0_NBE',
-        'location': 'NBEPOC_target_Dorado5000V6_mdisk4'
-    }
-]
-get_all_fcports = """id fc_io_port_id
-0 1
-"""
-get_single_fcport = """id 0
-fc_io_port_id 1
-port_id 1
-type fc
-port_speed 8Gb
-node_id 1
-node_name node1
-WWPN 500507680140EF3E
-nportid 850600
-status active
-switch_WWPN 200650EB1A8A59B8
-fpma N/A
-vlanid N/A
-fcf_MAC N/A
-attachment switch
-cluster_use local_partner
-adapter_location 1
-adapter_port_id 1
-fabric_WWN 100050EB1A8A59B8
- """
-get_iscsiport_1 = """id 1
-node_id 1
-node_name node1
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d7:5a:94
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover no
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 1
-node_id 1
-node_name node1
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d7:5a:94
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover yes
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 1
-node_id 2
-node_name node_165084
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d4:0c:f0
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover no
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 1
-node_id 2
-node_name node_165084
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d4:0c:f0
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover yes
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
- """
-get_iscsiport_2 = """id 2
-node_id 1
-node_name node1
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d7:5a:94
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover no
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 2
-node_id 1
-node_name node1
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d7:5a:94
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover yes
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 2
-node_id 2
-node_name node_165084
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d4:0c:f0
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover no
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
-
-id 2
-node_id 2
-node_name node_165084
-IP_address
-mask
-gateway
-IP_address_6
-prefix_6
-gateway_6
-MAC 34:40:b5:d4:0c:f0
-duplex Full
-state unconfigured
-speed 1Gb/s
-failover yes
-mtu 1500
-link_state active
-host
-remote_copy 0
-host_6
-remote_copy_6 0
-remote_copy_status
-remote_copy_status_6
-vlan
-vlan_6
-adapter_location 0
-adapter_port_id 1
-dcbx_state
-lossless_iscsi
-lossless_iscsi6
-iscsi_priority_tag
-fcoe_priority_tag
-pfc_enabled_tags
-pfc_disabled_tags
-priority_group_0
-priority_group_1
-priority_group_2
-priority_group_3
-priority_group_4
-priority_group_5
-priority_group_6
-priority_group_7
-bandwidth_allocation
-storage
-storage_6
- """
-port_result = [
-    {
-        'name': '0',
-        'storage_id': '12345',
-        'native_port_id': '0',
-        'location': 'node1_0',
-        'connection_status': 'connected',
-        'health_status': 'normal',
-        'type': 'fc',
-        'max_speed': 8589934592,
-        'native_parent_id': 'node1',
-        'wwn': '500507680140EF3E'
-    }, {
-        'name': 'node1_1',
-        'storage_id': '12345',
-        'native_port_id': 'node1_1',
-        'location': 'node1_1',
-        'connection_status': 'connected',
-        'health_status': 'abnormal',
-        'type': 'eth',
-        'max_speed': 1073741824,
-        'native_parent_id': 'node1',
-        'mac_address': '34:40:b5:d7:5a:94',
-        'ipv4': '',
-        'ipv4_mask': '',
-        'ipv6': '',
-        'ipv6_mask': ''
-    }, {
-        'name': 'node_165084_1',
-        'storage_id': '12345',
-        'native_port_id': 'node_165084_1',
-        'location': 'node_165084_1',
-        'connection_status': 'connected',
-        'health_status': 'abnormal',
-        'type': 'eth',
-        'max_speed': 1073741824,
-        'native_parent_id': 'node_165084',
-        'mac_address': '34:40:b5:d4:0c:f0',
-        'ipv4': '',
-        'ipv4_mask': '',
-        'ipv6': '',
-        'ipv6_mask': ''
-    }, {
-        'name': 'node1_2',
-        'storage_id': '12345',
-        'native_port_id': 'node1_2',
-        'location': 'node1_2',
-        'connection_status': 'connected',
-        'health_status': 'abnormal',
-        'type': 'eth',
-        'max_speed': 1073741824,
-        'native_parent_id': 'node1',
-        'mac_address': '34:40:b5:d7:5a:94',
-        'ipv4': '',
-        'ipv4_mask': '',
-        'ipv6': '',
-        'ipv6_mask': ''
-    }, {
-        'name': 'node_165084_2',
-        'storage_id': '12345',
-        'native_port_id': 'node_165084_2',
-        'location': 'node_165084_2',
-        'connection_status': 'connected',
-        'health_status': 'abnormal',
-        'type': 'eth',
-        'max_speed': 1073741824,
-        'native_parent_id': 'node_165084',
-        'mac_address': '34:40:b5:d4:0c:f0',
-        'ipv4': '',
-        'ipv4_mask': '',
-        'ipv6': '',
-        'ipv6_mask': ''
-    }
-]
-
-
-def create_driver():
-
-    SSHHandler.login = mock.Mock(
-        return_value={""})
-
-    return StorwizeSVCDriver(**ACCESS_INFO)
-
-
-class TestStorwizeSvcStorageDriver(TestCase):
-    driver = create_driver()
-
-    def test_init(self):
-        SSHHandler.login = mock.Mock(
-            return_value={""})
-        StorwizeSVCDriver(**ACCESS_INFO)
-
-    def test_list_storage(self):
-        SSHPool.get = mock.Mock(
-            return_value={paramiko.SSHClient()})
-        SSHHandler.do_exec = mock.Mock(
-            side_effect=[system_info])
-        storage = self.driver.get_storage(context)
-        self.assertDictEqual(storage, storage_result)
-
-    def test_list_storage_pools(self):
-        SSHPool.get = mock.Mock(
-            return_value={paramiko.SSHClient()})
-        SSHHandler.do_exec = mock.Mock(
-            side_effect=[pools_info, pool_info])
-        pool = self.driver.list_storage_pools(context)
-        self.assertDictEqual(pool[0], pool_result[0])
-
-    def test_list_volumes(self):
-        SSHPool.get = mock.Mock(
-            return_value={paramiko.SSHClient()})
-        SSHHandler.do_exec = mock.Mock(
-            side_effect=[volumes_info, volume_info])
-        volume = self.driver.list_volumes(context)
-        self.assertDictEqual(volume[0], volume_result[0])
-
-    def test_list_alerts(self):
-        query_para = {
-            "begin_time": 1605085070000,
-            "end_time": 1605085070000
-        }
-        SSHPool.get = mock.Mock(
-            return_value={paramiko.SSHClient()})
-        SSHHandler.do_exec = mock.Mock(
-            side_effect=[alerts_info, alert_info])
-        alert = self.driver.list_alerts(context, query_para)
-        self.assertEqual(alert[0].get('alert_id'),
-                         alert_result[0].get('alert_id'))
-
-    def test_parse_alert(self):
-        alert = self.driver.parse_alert(context, trap_info)
-        trap_alert_result['occur_time'] = alert['occur_time']
-        self.assertEqual(alert, trap_alert_result)
-
-    def test_clear_alert(self):
-        alert_id = 101
-        SSHPool.get = mock.Mock(
-            return_value={paramiko.SSHClient()})
-        SSHHandler.do_exec = mock.Mock(
-            side_effect=['CMMVC8275E'])
-        self.driver.clear_alert(context, alert_id)
-        with self.assertRaises(Exception) as exc:
-            SSHPool.get = mock.Mock(
-                return_value={paramiko.SSHClient()})
-            SSHHandler.do_exec = mock.Mock(
-                side_effect=['can not find alert'])
-            self.driver.clear_alert(context, alert_id)
-        self.assertIn('The results are invalid. can not find alert',
-                      str(exc.exception))
-
-    @mock.patch.object(SSHHandler, 'do_exec')
-    @mock.patch.object(SSHPool, 'get')
-    def test_list_controllers(self, mock_ssh_get, mock_control):
-        mock_ssh_get.return_value = {paramiko.SSHClient()}
-        mock_control.side_effect = [get_all_controllers, get_single_controller]
-        controller = self.driver.list_controllers(context)
-        self.assertEqual(controller, controller_result)
-
-    @mock.patch.object(SSHHandler, 'do_exec')
-    @mock.patch.object(SSHPool, 'get')
-    def test_list_disks(self, mock_ssh_get, mock_disk):
-        mock_ssh_get.return_value = {paramiko.SSHClient()}
-        mock_disk.side_effect = [get_all_disks, get_single_disk]
-        disk = self.driver.list_disks(context)
-        self.assertEqual(disk, disk_result)
-
-    @mock.patch.object(SSHHandler, 'do_exec')
-    @mock.patch.object(SSHPool, 'get')
-    def test_list_ports(self, mock_ssh_get, mock_port):
-        mock_ssh_get.return_value = {paramiko.SSHClient()}
-        mock_port.side_effect = [get_all_fcports, get_single_fcport,
-                                 get_iscsiport_1, get_iscsiport_2]
-        port = self.driver.list_ports(context)
-        self.assertEqual(port, port_result)
+    @staticmethod
+    def get_access_url():
+        return 'https://{ip}'
