@@ -1,567 +1,583 @@
-# Copyright 2021 The SODA Authors.
+# Copyright 2020 The SODA Authors.
+# All Rights Reserved.
 #
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
+#    Licensed under the Apache License, Version 2.0 (the "License"); you may
+#    not use this file except in compliance with the License. You may obtain
+#    a copy of the License at
 #
-#   http:#www.apache.org/licenses/LICENSE-2.0
+#         http://www.apache.org/licenses/LICENSE-2.0
 #
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+#    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+#    License for the specific language governing permissions and limitations
+#    under the License.
+import time
+
+import paramiko
 import six
-from oslo_log import log
+from oslo_log import log as logging
 from oslo_utils import units
 
-from delfin import exception
-from delfin.common import constants
-from delfin.drivers import driver
-from delfin.drivers.dell_emc.unity import rest_handler, alert_handler
-from delfin.drivers.dell_emc.unity.alert_handler import AlertHandler
+from delfin import exception, utils
+from delfin.common import constants, alert_util
+from delfin.drivers.utils.ssh_client import SSHPool
 
-LOG = log.getLogger(__name__)
+LOG = logging.getLogger(__name__)
 
 
-class UnityStorDriver(driver.StorageDriver):
-    """UnityStorDriver implement the DELL EMC Storage driver"""
-    HEALTH_OK = (5, 7)
+class SSHHandler(object):
+    OID_ERR_ID = '1.3.6.1.4.1.2.6.190.4.3'
+    OID_SEQ_NUMBER = '1.3.6.1.4.1.2.6.190.4.9'
+    OID_LAST_TIME = '1.3.6.1.4.1.2.6.190.4.10'
+    OID_OBJ_TYPE = '1.3.6.1.4.1.2.6.190.4.11'
+    OID_OBJ_NAME = '1.3.6.1.4.1.2.6.190.4.17'
+    OID_SEVERITY = '1.3.6.1.6.3.1.1.4.1.0'
+
+    TRAP_SEVERITY_MAP = {
+        '1.3.6.1.4.1.2.6.190.1': constants.Severity.CRITICAL,
+        '1.3.6.1.4.1.2.6.190.2': constants.Severity.WARNING,
+        '1.3.6.1.4.1.2.6.190.3': constants.Severity.INFORMATIONAL,
+    }
+
+    SEVERITY_MAP = {"warning": "Warning",
+                    "informational": "Informational",
+                    "error": "Major"
+                    }
+
+    DISK_PHYSICAL_TYPE = {
+        'fc': constants.DiskPhysicalType.FC,
+        'sas_direct': constants.DiskPhysicalType.SAS
+    }
+
+    SECONDS_TO_MS = 1000
+    ALERT_NOT_FOUND_CODE = 'CMMVC8275E'
 
     def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.rest_handler = rest_handler.RestHandler(**kwargs)
-        self.rest_handler.login()
+        self.ssh_pool = SSHPool(**kwargs)
 
-    def reset_connection(self, context, **kwargs):
-        self.rest_handler.logout()
-        self.rest_handler.verify = kwargs.get('verify', False)
-        self.rest_handler.login()
+    @staticmethod
+    def handle_split(split_str, split_char, arr_number):
+        split_value = ''
+        if split_str is not None and split_str != '':
+            tmp_value = split_str.split(split_char, 1)
+            if arr_number == 1 and len(tmp_value) > 1:
+                split_value = tmp_value[arr_number].strip()
+            elif arr_number == 0:
+                split_value = tmp_value[arr_number].strip()
+        return split_value
 
-    def close_connection(self):
-        self.rest_handler.logout()
+    @staticmethod
+    def parse_alert(alert):
+        try:
+            alert_model = dict()
+            alert_name = SSHHandler.handle_split(alert.get(
+                SSHHandler.OID_ERR_ID), ':', 1)
+            error_info = SSHHandler.handle_split(alert.get(
+                SSHHandler.OID_ERR_ID), ':', 0)
+            alert_id = SSHHandler.handle_split(error_info, '=', 1)
+            severity = SSHHandler.TRAP_SEVERITY_MAP.get(
+                alert.get(SSHHandler.OID_SEVERITY),
+                constants.Severity.INFORMATIONAL
+            )
+            alert_model['alert_id'] = str(alert_id)
+            alert_model['alert_name'] = alert_name
+            alert_model['severity'] = severity
+            alert_model['category'] = constants.Category.FAULT
+            alert_model['type'] = constants.EventType.EQUIPMENT_ALARM
+            alert_model['sequence_number'] = SSHHandler. \
+                handle_split(alert.get(SSHHandler.OID_SEQ_NUMBER), '=', 1)
+            timestamp = SSHHandler. \
+                handle_split(alert.get(SSHHandler.OID_LAST_TIME), '=', 1)
+            time_type = '%a %b %d %H:%M:%S %Y'
+            occur_time = int(time.mktime(time.strptime(
+                timestamp,
+                time_type)))
+            alert_model['occur_time'] = int(occur_time * SSHHandler.
+                                            SECONDS_TO_MS)
+            alert_model['description'] = alert_name
+            alert_model['resource_type'] = SSHHandler.handle_split(
+                alert.get(SSHHandler.OID_OBJ_TYPE), '=', 1)
+            alert_model['location'] = SSHHandler.handle_split(alert.get(
+                SSHHandler.OID_OBJ_NAME), '=', 1)
+            return alert_model
+        except Exception as e:
+            LOG.error(e)
+            msg = ("Failed to build alert model as some attributes missing "
+                   "in alert message:%s.") % (six.text_type(e))
+            raise exception.InvalidResults(msg)
 
-    def get_storage(self, context):
-        system_info = self.rest_handler.get_storage()
-        capacity = self.rest_handler.get_capacity()
-        version_info = self.rest_handler.get_soft_version()
-        status = constants.StorageStatus.OFFLINE
-        if system_info is not None and capacity is not None:
-            system_entries = system_info.get('entries')
-            for system in system_entries:
-                content = system.get('content', {})
-                name = content.get('name')
-                model = content.get('model')
-                serial_number = content.get('serialNumber')
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                break
-            capacity_info = capacity.get('entries')
-            for per_capacity in capacity_info:
-                content = per_capacity.get('content', {})
-                free = content.get('sizeFree')
-                total = content.get('sizeTotal')
-                used = content.get('sizeUsed')
-                subs = content.get('sizeSubscribed')
-                break
-            soft_version = version_info.get('entries')
-            for soft_info in soft_version:
-                content = soft_info.get('content', {})
-                version = content.get('id')
-                break
-            system_result = {
-                'name': name,
-                'vendor': 'DELL EMC',
-                'model': model,
+    def login(self):
+        try:
+            with self.ssh_pool.item() as ssh:
+                SSHHandler.do_exec('lssystem', ssh)
+        except Exception as e:
+            LOG.error("Failed to login ibm storwize_svc %s" %
+                      (six.text_type(e)))
+            raise e
+
+    @staticmethod
+    def do_exec(command_str, ssh):
+        """Execute command"""
+        try:
+            utils.check_ssh_injection(command_str)
+            if command_str is not None and ssh is not None:
+                stdin, stdout, stderr = ssh.exec_command(command_str)
+                res, err = stdout.read(), stderr.read()
+                re = res if res else err
+                result = re.decode()
+        except paramiko.AuthenticationException as ae:
+            LOG.error('doexec Authentication error:{}'.format(ae))
+            raise exception.InvalidUsernameOrPassword()
+        except Exception as e:
+            err = six.text_type(e)
+            LOG.error('doexec InvalidUsernameOrPassword error')
+            if 'timed out' in err:
+                raise exception.SSHConnectTimeout()
+            elif 'No authentication methods available' in err \
+                    or 'Authentication failed' in err:
+                raise exception.InvalidUsernameOrPassword()
+            elif 'not a valid RSA private key file' in err:
+                raise exception.InvalidPrivateKey()
+            else:
+                raise exception.SSHException(err)
+        return result
+
+    def exec_ssh_command(self, command):
+        try:
+            with self.ssh_pool.item() as ssh:
+                ssh_info = SSHHandler.do_exec(command, ssh)
+            return ssh_info
+        except Exception as e:
+            msg = "Failed to ssh ibm storwize_svc %s: %s" % \
+                  (command, six.text_type(e))
+            raise exception.SSHException(msg)
+
+    def change_capacity_to_bytes(self, unit):
+        unit = unit.upper()
+        if unit == 'TB':
+            result = units.Ti
+        elif unit == 'GB':
+            result = units.Gi
+        elif unit == 'MB':
+            result = units.Mi
+        elif unit == 'KB':
+            result = units.Ki
+        else:
+            result = 1
+        return int(result)
+
+    def parse_string(self, value):
+        capacity = 0
+        if value:
+            if value.isdigit():
+                capacity = float(value)
+            else:
+                unit = value[-2:]
+                capacity = float(value[:-2]) * int(
+                    self.change_capacity_to_bytes(unit))
+        return capacity
+
+    def get_storage(self):
+        try:
+            system_info = self.exec_ssh_command('lssystem')
+            storage_map = {}
+            self.handle_detail(system_info, storage_map, split=' ')
+            serial_number = storage_map.get('id')
+            status = 'normal' if storage_map.get('statistics_status') == 'on' \
+                else 'offline'
+            location = storage_map.get('location')
+            free_capacity = self.parse_string(storage_map.get(
+                'total_free_space'))
+            used_capacity = self.parse_string(storage_map.get(
+                'total_used_capacity'))
+            raw_capacity = self.parse_string(storage_map.get(
+                'total_mdisk_capacity'))
+            subscribed_capacity = self.parse_string(storage_map.get(
+                'virtual_capacity'))
+            firmware_version = ''
+            if storage_map.get('code_level') is not None:
+                firmware_version = storage_map.get('code_level').split(' ')[0]
+            s = {
+                'name': storage_map.get('name'),
+                'vendor': 'IBM',
+                'model': storage_map.get('product_name'),
                 'status': status,
                 'serial_number': serial_number,
-                'firmware_version': version,
-                'location': '',
-                'subscribed_capacity': int(subs),
-                'total_capacity': int(total),
-                'raw_capacity': int(total),
-                'used_capacity': int(used),
-                'free_capacity': int(free)
+                'firmware_version': firmware_version,
+                'location': location,
+                'total_capacity': int(free_capacity + used_capacity),
+                'raw_capacity': int(raw_capacity),
+                'subscribed_capacity': int(subscribed_capacity),
+                'used_capacity': int(used_capacity),
+                'free_capacity': int(free_capacity)
             }
-        return system_result
-
-    def list_storage_pools(self, context):
-        pool_info = self.rest_handler.get_all_pools()
-        pool_list = []
-        pool_type = constants.StorageType.UNIFIED
-        if pool_info is not None:
-            pool_entries = pool_info.get('entries')
-            for pool in pool_entries:
-                content = pool.get('content', {})
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                pool_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_storage_pool_id': str(content.get('id')),
-                    'description': content.get('description'),
-                    'status': status,
-                    'storage_type': pool_type,
-                    'total_capacity': int(content.get('sizeTotal')),
-                    'subscribed_capacity': int(content.get('sizeSubscribed')),
-                    'used_capacity': int(content.get('sizeUsed')),
-                    'free_capacity': int(content.get('sizeFree'))
-                }
-                pool_list.append(pool_result)
-        return pool_list
-
-    def volume_handler(self, volumes, volume_list):
-        if volumes is not None:
-            vol_entries = volumes.get('entries')
-            for volume in vol_entries:
-                content = volume.get('content', {})
-                total = content.get('sizeTotal')
-                used = content.get('sizeAllocated')
-                vol_type = constants.VolumeType.THICK
-                if content.get('isThinEnabled') is True:
-                    vol_type = constants.VolumeType.THIN
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                volume_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'description': content.get('description'),
-                    'status': status,
-                    'native_volume_id': str(content.get('id')),
-                    'native_storage_pool_id': content.get('pool').get('id'),
-                    'wwn': content.get('wwn'),
-                    'type': vol_type,
-                    'total_capacity': int(total),
-                    'used_capacity': int(used),
-                    'free_capacity': int(total - used)
-                }
-                volume_list.append(volume_result)
-
-    def list_volumes(self, context):
-        page_number = 1
-        volume_list = []
-        while True:
-            luns = self.rest_handler.get_all_luns(page_number)
-            if 'entries' not in luns:
-                break
-            if len(luns['entries']) < 1:
-                break
-            self.volume_handler(luns, volume_list)
-            page_number = page_number + 1
-
-        return volume_list
-
-    def list_alerts(self, context, query_para=None):
-        page_number = 1
-        alert_model_list = []
-        while True:
-            alert_list = self.rest_handler.get_all_alerts(page_number)
-            if 'entries' not in alert_list:
-                break
-            if len(alert_list['entries']) < 1:
-                break
-            alert_handler.AlertHandler() \
-                .parse_queried_alerts(alert_model_list, alert_list, query_para)
-            page_number = page_number + 1
-
-        return alert_model_list
-
-    def list_controllers(self, context):
-        try:
-            controller_list = []
-            controller_info = self.rest_handler.get_all_controllers()
-            if controller_info is not None:
-                pool_entries = controller_info.get('entries')
-                for pool in pool_entries:
-                    content = pool.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.StorageStatus.NORMAL
-                    else:
-                        status = constants.StorageStatus.ABNORMAL
-                    controller_result = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_controller_id': content.get('id'),
-                        'status': status,
-                        'location': content.get('slotNumber'),
-                        'memory_size':
-                            int(content.get('memorySize')) * units.Mi
-                    }
-                    controller_list.append(controller_result)
-            return controller_list
+            return s
+        except exception.DelfinException as e:
+            err_msg = "Failed to get storage: %s" % (six.text_type(e.msg))
+            LOG.error(err_msg)
+            raise e
         except Exception as err:
-            err_msg = "Failed to get controller metrics from Unity: %s" %\
-                      (six.text_type(err))
+            err_msg = "Failed to get storage: %s" % (six.text_type(err))
             LOG.error(err_msg)
             raise exception.InvalidResults(err_msg)
 
-    @staticmethod
-    def handle_port_ip(ip, result):
-        if ip is None:
-            ip = result
-        else:
-            ip = '%s;%s' % (ip, result)
-        return ip
+    def handle_detail(self, deltail_info, detail_map, split):
+        detail_arr = deltail_info.split('\n')
+        for detail in detail_arr:
+            if detail is not None and detail != '':
+                strinfo = detail.split(split, 1)
+                key = strinfo[0]
+                value = ''
+                if len(strinfo) > 1:
+                    value = strinfo[1]
+                detail_map[key] = value
 
-    def get_eth_ports(self, port_list):
-        ports = self.rest_handler.get_all_ethports()
-        ip_interfaces = self.rest_handler.get_port_interface()
-        if ports is not None:
-            port_entries = ports.get('entries')
-            for port in port_entries:
-                content = port.get('content', {})
-                health_value = content.get('health', {}).get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
+    def list_storage_pools(self, storage_id):
+        try:
+            pool_list = []
+            pool_info = self.exec_ssh_command('lsmdiskgrp')
+            pool_res = pool_info.split('\n')
+            for i in range(1, len(pool_res)):
+                if pool_res[i] is None or pool_res[i] == '':
+                    continue
+
+                pool_str = ' '.join(pool_res[i].split())
+                strinfo = pool_str.split(' ')
+                detail_command = 'lsmdiskgrp %s' % strinfo[0]
+                deltail_info = self.exec_ssh_command(detail_command)
+                pool_map = {}
+                self.handle_detail(deltail_info, pool_map, split=' ')
+                status = 'normal' if pool_map.get('status') == 'online' \
+                    else 'offline'
+                total_cap = self.parse_string(pool_map.get('capacity'))
+                free_cap = self.parse_string(pool_map.get('free_capacity'))
+                used_cap = self.parse_string(pool_map.get('used_capacity'))
+                subscribed_capacity = self.parse_string(pool_map.get(
+                    'virtual_capacity'))
+                p = {
+                    'name': pool_map.get('name'),
+                    'storage_id': storage_id,
+                    'native_storage_pool_id': pool_map.get('id'),
+                    'description': '',
+                    'status': status,
+                    'storage_type': constants.StorageType.BLOCK,
+                    'subscribed_capacity': int(subscribed_capacity),
+                    'total_capacity': int(total_cap),
+                    'used_capacity': int(used_cap),
+                    'free_capacity': int(free_cap)
+                }
+                pool_list.append(p)
+
+            return pool_list
+        except exception.DelfinException as e:
+            err_msg = "Failed to get storage pool: %s" % (six.text_type(e))
+            LOG.error(err_msg)
+            raise e
+        except Exception as err:
+            err_msg = "Failed to get storage pool: %s" % (six.text_type(err))
+            LOG.error(err_msg)
+            raise exception.InvalidResults(err_msg)
+
+    def list_volumes(self, storage_id):
+        try:
+            volume_list = []
+            volume_info = self.exec_ssh_command('lsvdisk')
+            volume_res = volume_info.split('\n')
+            for i in range(1, len(volume_res)):
+                if volume_res[i] is None or volume_res[i] == '':
+                    continue
+                volume_str = ' '.join(volume_res[i].split())
+                strinfo = volume_str.split(' ')
+                volume_name = strinfo[1]
+                detail_command = 'lsvdisk -delim : %s' % volume_name
+                deltail_info = self.exec_ssh_command(detail_command)
+                volume_map = {}
+                self.handle_detail(deltail_info, volume_map, split=':')
+                status = 'normal' if volume_map.get('status') == 'online' \
+                    else 'offline'
+                volume_type = 'thin' if volume_map.get('se_copy') == 'yes' \
+                    else 'thick'
+                total_capacity = self.parse_string(volume_map.get('capacity'))
+                free_capacity = self.parse_string(volume_map.
+                                                  get('free_capacity'))
+                used_capacity = self.parse_string(volume_map.
+                                                  get('used_capacity'))
+                compressed = True
+                deduplicated = True
+                if volume_map.get('compressed_copy') == 'no':
+                    compressed = False
+                if volume_map.get('deduplicated_copy') == 'no':
+                    deduplicated = False
+
+                v = {
+                    'name': volume_map.get('name'),
+                    'storage_id': storage_id,
+                    'description': '',
+                    'status': status,
+                    'native_volume_id': str(volume_map.get('id')),
+                    'native_storage_pool_id': volume_map.get('mdisk_grp_id'),
+                    'wwn': str(volume_map.get('vdisk_UID')),
+                    'type': volume_type,
+                    'total_capacity': int(total_capacity),
+                    'used_capacity': int(used_capacity),
+                    'free_capacity': int(free_capacity),
+                    'compressed': compressed,
+                    'deduplicated': deduplicated
+                }
+                volume_list.append(v)
+
+            return volume_list
+        except exception.DelfinException as e:
+            err_msg = "Failed to get storage volume: %s" % (six.text_type(e))
+            LOG.error(err_msg)
+            raise e
+        except Exception as err:
+            err_msg = "Failed to get storage volume: %s" % (six.text_type(err))
+            LOG.error(err_msg)
+            raise exception.InvalidResults(err_msg)
+
+    def list_alerts(self, query_para):
+        try:
+            alert_list = []
+            alert_info = self.exec_ssh_command('lseventlog -monitoring yes '
+                                               '-message no')
+            alert_res = alert_info.split('\n')
+            for i in range(1, len(alert_res)):
+                if alert_res[i] is None or alert_res[i] == '':
+                    continue
+                alert_str = ' '.join(alert_res[i].split())
+                strinfo = alert_str.split(' ', 1)
+                detail_command = 'lseventlog %s' % strinfo[0]
+                deltail_info = self.exec_ssh_command(detail_command)
+                alert_map = {}
+                self.handle_detail(deltail_info, alert_map, split=' ')
+                occur_time = int(alert_map.get('last_timestamp_epoch')) * \
+                    self.SECONDS_TO_MS
+                if not alert_util.is_alert_in_time_range(query_para,
+                                                         occur_time):
+                    continue
+                alert_name = alert_map.get('event_id_text', '')
+                event_id = alert_map.get('event_id')
+                location = alert_map.get('object_name', '')
+                resource_type = alert_map.get('object_type', '')
+                severity = self.SEVERITY_MAP.get(alert_map.
+                                                 get('notification_type'))
+                if severity == 'Informational' or severity is None:
+                    continue
+                alert_model = {
+                    'alert_id': event_id,
+                    'alert_name': alert_name,
+                    'severity': severity,
+                    'category': constants.Category.FAULT,
+                    'type': 'EquipmentAlarm',
+                    'sequence_number': alert_map.get('sequence_number'),
+                    'occur_time': occur_time,
+                    'description': alert_name,
+                    'resource_type': resource_type,
+                    'location': location
+                }
+                alert_list.append(alert_model)
+
+            return alert_list
+        except exception.DelfinException as e:
+            err_msg = "Failed to get storage alert: %s" % (six.text_type(e))
+            LOG.error(err_msg)
+            raise e
+        except Exception as err:
+            err_msg = "Failed to get storage alert: %s" % (six.text_type(err))
+            LOG.error(err_msg)
+            raise exception.InvalidResults(err_msg)
+
+    def fix_alert(self, alert):
+        command_line = 'cheventlog -fix %s' % alert
+        result = self.exec_ssh_command(command_line)
+        if result:
+            if self.ALERT_NOT_FOUND_CODE not in result:
+                raise exception.InvalidResults(six.text_type(result))
+            LOG.warning("Alert %s doesn't exist.", alert)
+
+    def list_controllers(self, storage_id):
+        try:
+            controller_list = []
+            control_info = self.exec_ssh_command('lscontroller')
+            control_res = control_info.split('\n')
+            for i in range(1, len(control_res)):
+                if control_res[i] is None or control_res[i] == '':
+                    continue
+                control_str = ' '.join(control_res[i].split())
+                str_info = control_str.split(' ')
+                control_id = str_info[0]
+                detail_command = 'lscontroller %s' % control_id
+                deltail_info = self.exec_ssh_command(detail_command)
+                control_map = {}
+                self.handle_detail(deltail_info, control_map, split=' ')
+                status = constants.ControllerStatus.NORMAL
+                if control_map.get('degraded') == 'yes':
+                    status = constants.ControllerStatus.ABNORMAL
+                controller_result = {
+                    'name': control_map.get('controller_name'),
+                    'storage_id': storage_id,
+                    'native_controller_id': control_map.get('id'),
+                    'status': status,
+                    'soft_version': control_map.get('product_id_low'),
+                    'location': control_map.get('controller_name')
+                }
+                controller_list.append(controller_result)
+            return controller_list
+        except Exception as err:
+            err_msg = "Failed to get controller attributes from Storwize: %s"\
+                      % (six.text_type(err))
+            LOG.error(err_msg)
+            raise exception.InvalidResults(err_msg)
+
+    def list_disks(self, storage_id):
+        try:
+            disk_list = []
+            disk_info = self.exec_ssh_command('lsmdisk')
+            disk_res = disk_info.split('\n')
+            for i in range(1, len(disk_res)):
+                if disk_res[i] is None or disk_res[i] == '':
+                    continue
+                control_str = ' '.join(disk_res[i].split())
+                str_info = control_str.split(' ')
+                disk_id = str_info[0]
+                detail_command = 'lsmdisk %s' % disk_id
+                deltail_info = self.exec_ssh_command(detail_command)
+                disk_map = {}
+                self.handle_detail(deltail_info, disk_map, split=' ')
+                status = constants.DiskStatus.NORMAL
+                if disk_map.get('status') == 'offline':
+                    status = constants.DiskStatus.OFFLINE
+                physical_type = SSHHandler.DISK_PHYSICAL_TYPE.get(
+                    disk_map.get('fabric_type'),
+                    constants.DiskPhysicalType.UNKNOWN)
+                location = '%s_%s' % (disk_map.get('controller_name'),
+                                      disk_map.get('name'))
+                disk_result = {
+                    'name': disk_map.get('name'),
+                    'storage_id': storage_id,
+                    'native_disk_id': disk_map.get('id'),
+                    'capacity': int(self.parse_string(
+                        disk_map.get('capacity'))),
+                    'status': status,
+                    'physical_type': physical_type,
+                    'native_disk_group_id': disk_map.get('mdisk_grp_name'),
+                    'location': location
+                }
+                disk_list.append(disk_result)
+            return disk_list
+        except Exception as err:
+            err_msg = "Failed to get disk attributes from Storwize: %s" % \
+                      (six.text_type(err))
+            raise exception.InvalidResults(err_msg)
+
+    def get_fc_port(self, port_list, storage_id):
+        fc_info = self.exec_ssh_command('lsportfc')
+        fc_res = fc_info.split('\n')
+        for i in range(1, len(fc_res)):
+            if fc_res[i] is None or fc_res[i] == '':
+                continue
+            control_str = ' '.join(fc_res[i].split())
+            str_info = control_str.split(' ')
+            port_id = str_info[0]
+            detail_command = 'lsportfc %s' % port_id
+            deltail_info = self.exec_ssh_command(detail_command)
+            port_map = {}
+            self.handle_detail(deltail_info, port_map, split=' ')
+            status = constants.PortHealthStatus.NORMAL
+            conn_status = constants.PortConnectionStatus.CONNECTED
+            if port_map.get('status') != 'active':
+                status = constants.PortHealthStatus.ABNORMAL
+                conn_status = constants.PortConnectionStatus.DISCONNECTED
+            port_type = constants.PortType.FC
+            if port_map.get('type') == 'ethernet':
+                port_type = constants.PortType.ETH
+            location = '%s_%s' % (port_map.get('node_name'),
+                                  port_map.get('id'))
+            port_result = {
+                'name': port_map.get('id'),
+                'storage_id': storage_id,
+                'native_port_id': port_map.get('id'),
+                'location': location,
+                'connection_status': conn_status,
+                'health_status': status,
+                'type': port_type,
+                'max_speed':
+                    int(self.parse_string(port_map.get('port_speed'))),
+                'native_parent_id': port_map.get('node_name'),
+                'wwn': port_map.get('WWPN')
+            }
+            port_list.append(port_result)
+
+    def get_iscsi_port(self, port_list, storage_id):
+        for i in range(1, 3):
+            port_array = []
+            port_command = 'lsportip %s' % i
+            port_info = self.exec_ssh_command(port_command)
+            port_arr = port_info.split('\n')
+            port_map = {}
+            for detail in port_arr:
+                if detail is not None and detail != '':
+                    strinfo = detail.split(' ', 1)
+                    key = strinfo[0]
+                    value = ''
+                    if len(strinfo) > 1:
+                        value = strinfo[1]
+                    port_map[key] = value
                 else:
-                    status = constants.StorageStatus.ABNORMAL
-                conn_status = constants.PortConnectionStatus.CONNECTED if \
-                    content.get('isLinkUp') is True \
-                    else constants.PortConnectionStatus.DISCONNECTED
-                ipv4 = None
-                ipv4_mask = None
-                ipv6 = None
-                ipv6_mask = None
-                for ip_info in ip_interfaces.get('entries'):
-                    ip_content = ip_info.get('content', {})
-                    if content.get('id') == ip_content.get(
-                            'ipPort').get('id'):
-                        if ip_content.get('ipProtocolVersion') == 4:
-                            ipv4 = UnityStorDriver.handle_port_ip(
-                                ipv4, ip_content.get('ipAddress'))
-                            ipv4_mask = UnityStorDriver.handle_port_ip(
-                                ipv4_mask, ip_content.get('netmask'))
-                        else:
-                            ipv6 = UnityStorDriver.handle_port_ip(
-                                ipv6, ip_content.get('ipAddress'))
-                            ipv6_mask = UnityStorDriver.handle_port_ip(
-                                ipv6_mask, ip_content.get('netmask'))
+                    if len(port_map) > 1:
+                        port_array.append(port_map)
+                        port_map = {}
+                        continue
+            for port in port_array:
+                if port.get('failover') == 'yes':
+                    continue
+                status = constants.PortHealthStatus.ABNORMAL
+                if port.get('state') == 'online':
+                    status = constants.PortHealthStatus.NORMAL
+                conn_status = constants.PortConnectionStatus.DISCONNECTED
+                if port.get('link_state') == 'active':
+                    conn_status = constants.PortConnectionStatus.CONNECTED
+                port_type = constants.PortType.ETH
+                location = '%s_%s' % (port.get('node_name'),
+                                      port.get('id'))
                 port_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_port_id': content.get('id'),
-                    'location': content.get('name'),
+                    'name': location,
+                    'storage_id': storage_id,
+                    'native_port_id': location,
+                    'location': location,
                     'connection_status': conn_status,
                     'health_status': status,
-                    'type': constants.PortType.ETH,
-                    'logical_type': '',
-                    'max_speed': int(content.get('speed')) * units.Mi,
-                    'native_parent_id':
-                        content.get('storageProcessor').get('id'),
-                    'wwn': '',
-                    'mac_address': content.get('macAddress'),
-                    'ipv4': ipv4,
-                    'ipv4_mask': ipv4_mask,
-                    'ipv6': ipv6,
-                    'ipv6_mask': ipv6_mask
+                    'type': port_type,
+                    'max_speed': int(self.handle_port_bps(port.get('speed'))),
+                    'native_parent_id': port.get('node_name'),
+                    'mac_address': port.get('MAC'),
+                    'ipv4': port.get('IP_address'),
+                    'ipv4_mask': port.get('mask'),
+                    'ipv6': port.get('IP_address_6'),
+                    'ipv6_mask': port.get('mask')
                 }
                 port_list.append(port_result)
 
-    def get_fc_port(self, port_list):
-        ports = self.rest_handler.get_all_fcports()
-        if ports is not None:
-            port_entries = ports.get('entries')
-            for port in port_entries:
-                content = port.get('content', {})
-                health_value = content.get('health', {}).get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                conn_status = status
-                port_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_port_id': content.get('id'),
-                    'location': content.get('slotNumber'),
-                    'connection_status': conn_status,
-                    'health_status': status,
-                    'type': constants.PortType.FC,
-                    'logical_type': '',
-                    'max_speed': int(content.get('currentSpeed')) * units.Gi,
-                    'native_parent_id':
-                        content.get('storageProcessor').get('id'),
-                    'wwn': content.get('wwn')
-                }
-                port_list.append(port_result)
+    def handle_port_bps(self, value):
+        speed = 0
+        if value:
+            if value.isdigit():
+                speed = float(value)
+            else:
+                unit = value[-4:-2]
+                speed = float(value[:-4]) * int(
+                    self.change_capacity_to_bytes(unit))
+        return speed
 
-    def list_ports(self, context):
+    def list_ports(self, storage_id):
         try:
             port_list = []
-            self.get_eth_ports(port_list)
-            self.get_fc_port(port_list)
+            self.get_fc_port(port_list, storage_id)
+            self.get_iscsi_port(port_list, storage_id)
             return port_list
         except Exception as err:
-            err_msg = "Failed to get ports metrics from Unity: %s" % \
+            err_msg = "Failed to get ports attributes from Storwize: %s" % \
                       (six.text_type(err))
             raise exception.InvalidResults(err_msg)
-
-    def list_disks(self, context):
-        try:
-            disks = self.rest_handler.get_all_disks()
-            disk_list = []
-            if disks is not None:
-                disk_entries = disks.get('entries')
-                for disk in disk_entries:
-                    content = disk.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.StorageStatus.NORMAL
-                    else:
-                        status = constants.StorageStatus.ABNORMAL
-                    disk_result = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_disk_id': content.get('id'),
-                        'serial_number': content.get('emcSerialNumber'),
-                        'manufacturer': content.get('manufacturer'),
-                        'model': content.get('model'),
-                        'firmware': content.get('version'),
-                        'speed': int(content.get('rpm')),
-                        'capacity': int(content.get('size')),
-                        'status': status,
-                        'physical_type': constants.DiskPhysicalType.SAS,
-                        'logical_type': '',
-                        'native_disk_group_id':
-                            content.get('diskGroup').get('id'),
-                        'location': content.get('slotNumber')
-                    }
-                    disk_list.append(disk_result)
-            return disk_list
-
-        except Exception as err:
-            err_msg = "Failed to get disk metrics from Unity: %s" % \
-                      (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_filesystems(self, context):
-        try:
-            files = self.rest_handler.get_all_filesystems()
-            fs_list = []
-            if files is not None:
-                fs_entries = files.get('entries')
-                for file in fs_entries:
-                    content = file.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.FilesystemStatus.NORMAL
-                    else:
-                        status = constants.FilesystemStatus.FAULTY
-                    fs_type = constants.VolumeType.THICK
-                    if content.get('isThinEnabled') is True:
-                        fs_type = constants.VolumeType.THIN
-                    fs = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_filesystem_id': content.get('id'),
-                        'native_pool_id': content.get('pool').get('id'),
-                        'status': status,
-                        'type': fs_type,
-                        'total_capacity': int(content.get('sizeTotal')),
-                        'used_capacity': int(content.get('sizeAllocated')),
-                        'free_capacity': int(content.get('sizeTotal')) - int(
-                            content.get('sizeAllocated')),
-                        'worm': constants.WORMType.NON_WORM
-                    }
-                    fs_list.append(fs)
-            return fs_list
-        except Exception as err:
-            err_msg = "Failed to get filesystem metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_qtrees(self, context):
-        try:
-            qts = self.rest_handler.get_all_qtrees()
-            qt_list = []
-            if qts is not None:
-                qts_entries = qts.get('entries')
-                for qtree in qts_entries:
-                    content = qtree.get('content', {})
-                    path = '/%s%s' % (content.get('filesystem').get('id'),
-                                      content.get('path'))
-                    qt = {
-                        'name': content.get('id'),
-                        'storage_id': self.storage_id,
-                        'native_qtree_id': content.get('id'),
-                        'native_filesystem_id':
-                            content.get('filesystem').get('id'),
-                        'path': path
-                    }
-                    qt_list.append(qt)
-            return qt_list
-        except Exception as err:
-            err_msg = "Failed to get qtree metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def get_share(self, share_list, protocol):
-        try:
-            if protocol == 'cifs':
-                shares = self.rest_handler.get_all_cifsshares()
-                protocol = constants.ShareProtocol.CIFS
-            else:
-                shares = self.rest_handler.get_all_nfsshares()
-                protocol = constants.ShareProtocol.NFS
-            filesystems = self.rest_handler.get_all_filesystems()
-            if shares is not None:
-                share_entries = shares.get('entries')
-                for share in share_entries:
-                    content = share.get('content', {})
-                    file_entries = filesystems.get('entries')
-                    file_name = ''
-                    for file in file_entries:
-                        file_content = file.get('content', {})
-                        if file_content.get('id') == content.get(
-                                'filesystem', {}).get('id'):
-                            file_name = file_content.get('name')
-                            break
-                    path = '/%s%s' % (file_name, content.get('path'))
-                    fs = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_share_id': content.get('id'),
-                        'native_filesystem_id':
-                            content.get('filesystem').get('id'),
-                        'path': path,
-                        'protocol': protocol
-                    }
-                    share_list.append(fs)
-        except Exception as err:
-            err_msg = "Failed to get share metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_shares(self, context):
-        try:
-            share_list = []
-            self.get_share(share_list, 'cifs')
-            self.get_share(share_list, 'nfs')
-            return share_list
-        except Exception as err:
-            err_msg = "Failed to get shares metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def get_tree_quotas(self, quotas_list):
-        quota_configs = self.rest_handler.get_quota_configs()
-        qts = self.rest_handler.get_all_qtrees()
-        if qts is None:
-            return
-        qt_entries = qts.get('entries')
-        conf_entries = quota_configs.get('entries')
-        for quota in qt_entries:
-            capacity_hard_limit = 0
-            capacity_soft_limit = 0
-            file_hard_limit = 0
-            file_soft_limit = 0
-            limit_type = 'block'
-            content = quota.get('content', {})
-            for conf in conf_entries:
-                conf_content = conf.get('content', {})
-                if conf_content.get('id') == content.get(
-                        'quotaConfig').get('id'):
-                    if int(conf_content.get('quotaPolicy')) == 0:
-                        limit_type = 'file'
-                    break
-            if limit_type == 'file':
-                file_hard_limit = content.get('hardLimit')
-                file_soft_limit = content.get('softLimit')
-            else:
-                capacity_hard_limit = content.get('hardLimit')
-                capacity_soft_limit = content.get('softLimit')
-            qt = {
-                "native_quota_id": content.get('id'),
-                "type": constants.QuotaType.TREE,
-                "storage_id": self.storage_id,
-                "native_filesystem_id":
-                    content.get('filesystem').get('id'),
-                "native_qtree_id": content.get('id'),
-                "capacity_hard_limit": capacity_hard_limit,
-                "capacity_soft_limit": capacity_soft_limit,
-                "file_hard_limit": file_hard_limit,
-                "file_soft_limit": file_soft_limit,
-                "used_capacity": int(content.get('sizeUsed'))
-            }
-            quotas_list.append(qt)
-
-    def get_user_quotas(self, quotas_list):
-        quota_configs = self.rest_handler.get_quota_configs()
-        user_qts = self.rest_handler.get_all_userquotas()
-        if user_qts is None:
-            return
-        conf_entries = quota_configs.get('entries')
-        user_entries = user_qts.get('entries')
-        for user_quota in user_entries:
-            capacity_hard_limit = 0
-            capacity_soft_limit = 0
-            file_hard_limit = 0
-            file_soft_limit = 0
-            limit_type = 'block'
-            content = user_quota.get('content', {})
-            if content.get('treeQuota'):
-                for conf in conf_entries:
-                    conf_content = conf.get('content', {})
-                    if conf_content.get('treeQuota').get('id')\
-                            == content.get('treeQuota').get('id'):
-                        if int(conf_content.get('quotaPolicy')) == 0:
-                            limit_type = 'file'
-                        break
-            if limit_type == 'file':
-                file_hard_limit = content.get('hardLimit')
-                file_soft_limit = content.get('softLimit')
-            else:
-                capacity_hard_limit = content.get('hardLimit')
-                capacity_soft_limit = content.get('softLimit')
-            qt = {
-                "native_quota_id": content.get('id'),
-                "type": constants.QuotaType.USER,
-                "storage_id": self.storage_id,
-                "native_filesystem_id":
-                    content.get('filesystem').get('id'),
-                "native_qtree_id": content.get('id'),
-                "capacity_hard_limit": capacity_hard_limit,
-                "capacity_soft_limit": capacity_soft_limit,
-                "file_hard_limit": file_hard_limit,
-                "file_soft_limit": file_soft_limit,
-                "used_capacity": int(content.get('sizeUsed'))
-            }
-            quotas_list.append(qt)
-
-    def list_quotas(self, context):
-        try:
-            quotas_list = []
-            self.get_tree_quotas(quotas_list)
-            self.get_user_quotas(quotas_list)
-            return quotas_list
-        except Exception as err:
-            err_msg = "Failed to get quotas metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def add_trap_config(self, context, trap_config):
-        pass
-
-    def remove_trap_config(self, context, trap_config):
-        pass
-
-    @staticmethod
-    def parse_alert(context, alert):
-        return AlertHandler.parse_alert(context, alert)
-
-    def clear_alert(self, context, alert):
-        return self.rest_handler.remove_alert(alert)
-
-    @staticmethod
-    def get_access_url():
-        return 'https://{ip}'
