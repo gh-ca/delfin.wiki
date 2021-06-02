@@ -11,557 +11,1446 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import six
-from oslo_log import log
-from oslo_utils import units
+import sys
+from unittest import TestCase, mock
 
-from delfin import exception
-from delfin.common import constants
-from delfin.drivers import driver
-from delfin.drivers.dell_emc.unity import rest_handler, alert_handler
-from delfin.drivers.dell_emc.unity.alert_handler import AlertHandler
+sys.modules['delfin.cryptor'] = mock.Mock()
+from delfin import context
+from delfin.drivers.dell_emc.unity.rest_handler import RestHandler
+from delfin.drivers.dell_emc.unity.unity import UnityStorDriver
 
-LOG = log.getLogger(__name__)
-
-
-class UnityStorDriver(driver.StorageDriver):
-    """UnityStorDriver implement the DELL EMC Storage driver"""
-    HEALTH_OK = (5, 7)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.rest_handler = rest_handler.RestHandler(**kwargs)
-        self.rest_handler.login()
-
-    def reset_connection(self, context, **kwargs):
-        self.rest_handler.logout()
-        self.rest_handler.verify = kwargs.get('verify', False)
-        self.rest_handler.login()
-
-    def close_connection(self):
-        self.rest_handler.logout()
-
-    def get_storage(self, context):
-        system_info = self.rest_handler.get_storage()
-        capacity = self.rest_handler.get_capacity()
-        version_info = self.rest_handler.get_soft_version()
-        status = constants.StorageStatus.OFFLINE
-        if system_info is not None and capacity is not None:
-            system_entries = system_info.get('entries')
-            for system in system_entries:
-                content = system.get('content', {})
-                name = content.get('name')
-                model = content.get('model')
-                serial_number = content.get('serialNumber')
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                break
-            capacity_info = capacity.get('entries')
-            for per_capacity in capacity_info:
-                content = per_capacity.get('content', {})
-                free = content.get('sizeFree')
-                total = content.get('sizeTotal')
-                used = content.get('sizeUsed')
-                subs = content.get('sizeSubscribed')
-                break
-            soft_version = version_info.get('entries')
-            for soft_info in soft_version:
-                content = soft_info.get('content', {})
-                version = content.get('id')
-                break
-            system_result = {
-                'name': name,
-                'vendor': 'DELL EMC',
-                'model': model,
-                'status': status,
-                'serial_number': serial_number,
-                'firmware_version': version,
-                'location': '',
-                'subscribed_capacity': int(subs),
-                'total_capacity': int(total),
-                'raw_capacity': int(total),
-                'used_capacity': int(used),
-                'free_capacity': int(free)
+ACCESS_INFO = {
+    "storage_id": "12345",
+    "rest": {
+        "host": "110.143.132.231",
+        "port": "8443",
+        "username": "username",
+        "password": "cGFzc3dvcmQ="
+    }
+}
+GET_STORAGE_NORMAL = {
+    "entries": [
+        {
+            "content": {
+                "id": "0",
+                "health": {
+                    "value": 5,
+                },
+                "name": "CETV3182000026",
+                "model": "Unity 350F",
+                "serialNumber": "CETV3182000026"
             }
-        return system_result
-
-    def list_storage_pools(self, context):
-        pool_info = self.rest_handler.get_all_pools()
-        pool_list = []
-        pool_type = constants.StorageType.UNIFIED
-        if pool_info is not None:
-            pool_entries = pool_info.get('entries')
-            for pool in pool_entries:
-                content = pool.get('content', {})
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                pool_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_storage_pool_id': str(content.get('id')),
-                    'description': content.get('description'),
-                    'status': status,
-                    'storage_type': pool_type,
-                    'total_capacity': int(content.get('sizeTotal')),
-                    'subscribed_capacity': int(content.get('sizeSubscribed')),
-                    'used_capacity': int(content.get('sizeUsed')),
-                    'free_capacity': int(content.get('sizeFree'))
-                }
-                pool_list.append(pool_result)
-        return pool_list
-
-    def volume_handler(self, volumes, volume_list):
-        if volumes is not None:
-            vol_entries = volumes.get('entries')
-            for volume in vol_entries:
-                content = volume.get('content', {})
-                total = content.get('sizeTotal')
-                used = content.get('sizeAllocated')
-                vol_type = constants.VolumeType.THICK
-                if content.get('isThinEnabled') is True:
-                    vol_type = constants.VolumeType.THIN
-                health_value = content.get('health').get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                volume_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'description': content.get('description'),
-                    'status': status,
-                    'native_volume_id': str(content.get('id')),
-                    'native_storage_pool_id': content.get('pool').get('id'),
-                    'wwn': content.get('wwn'),
-                    'type': vol_type,
-                    'total_capacity': int(total),
-                    'used_capacity': int(used),
-                    'free_capacity': int(total - used)
-                }
-                volume_list.append(volume_result)
-
-    def list_volumes(self, context):
-        page_number = 1
-        volume_list = []
-        while True:
-            luns = self.rest_handler.get_all_luns(page_number)
-            if 'entries' not in luns:
-                break
-            if len(luns['entries']) < 1:
-                break
-            self.volume_handler(luns, volume_list)
-            page_number = page_number + 1
-
-        return volume_list
-
-    def list_alerts(self, context, query_para=None):
-        page_number = 1
-        alert_model_list = []
-        while True:
-            alert_list = self.rest_handler.get_all_alerts(page_number)
-            if 'entries' not in alert_list:
-                break
-            if len(alert_list['entries']) < 1:
-                break
-            alert_handler.AlertHandler() \
-                .parse_queried_alerts(alert_model_list, alert_list, query_para)
-            page_number = page_number + 1
-
-        return alert_model_list
-
-    def list_controllers(self, context):
-        try:
-            controller_list = []
-            controller_info = self.rest_handler.get_all_controllers()
-            if controller_info is not None:
-                pool_entries = controller_info.get('entries')
-                for pool in pool_entries:
-                    content = pool.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.StorageStatus.NORMAL
-                    else:
-                        status = constants.StorageStatus.ABNORMAL
-                    controller_result = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_controller_id': content.get('id'),
-                        'status': status,
-                        'location': content.get('slotNumber'),
-                        'memory_size':
-                            int(content.get('memorySize')) * units.Mi
-                    }
-                    controller_list.append(controller_result)
-            return controller_list
-        except Exception as err:
-            err_msg = "Failed to get controller metrics from Unity: %s" %\
-                      (six.text_type(err))
-            LOG.error(err_msg)
-            raise exception.InvalidResults(err_msg)
-
-    @staticmethod
-    def handle_port_ip(ip, result):
-        if ip is None:
-            ip = result
-        else:
-            ip = '%s;%s' % (ip, result)
-        return ip
-
-    def get_eth_ports(self, port_list):
-        ports = self.rest_handler.get_all_ethports()
-        ip_interfaces = self.rest_handler.get_port_interface()
-        if ports is not None:
-            port_entries = ports.get('entries')
-            for port in port_entries:
-                content = port.get('content', {})
-                health_value = content.get('health', {}).get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                conn_status = constants.PortConnectionStatus.CONNECTED if \
-                    content.get('isLinkUp') is True \
-                    else constants.PortConnectionStatus.DISCONNECTED
-                ipv4 = None
-                ipv4_mask = None
-                ipv6 = None
-                ipv6_mask = None
-                for ip_info in ip_interfaces.get('entries'):
-                    ip_content = ip_info.get('content', {})
-                    if content.get('id') == ip_content.get(
-                            'ipPort').get('id'):
-                        if ip_content.get('ipProtocolVersion') == 4:
-                            ipv4 = UnityStorDriver.handle_port_ip(
-                                ipv4, ip_content.get('ipAddress'))
-                            ipv4_mask = UnityStorDriver.handle_port_ip(
-                                ipv4_mask, ip_content.get('netmask'))
-                        else:
-                            ipv6 = UnityStorDriver.handle_port_ip(
-                                ipv6, ip_content.get('ipAddress'))
-                            ipv6_mask = UnityStorDriver.handle_port_ip(
-                                ipv6_mask, ip_content.get('netmask'))
-                port_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_port_id': content.get('id'),
-                    'location': content.get('name'),
-                    'connection_status': conn_status,
-                    'health_status': status,
-                    'type': constants.PortType.ETH,
-                    'logical_type': '',
-                    'max_speed': int(content.get('speed')) * units.Mi,
-                    'native_parent_id':
-                        content.get('storageProcessor').get('id'),
-                    'wwn': '',
-                    'mac_address': content.get('macAddress'),
-                    'ipv4': ipv4,
-                    'ipv4_mask': ipv4_mask,
-                    'ipv6': ipv6,
-                    'ipv6_mask': ipv6_mask
-                }
-                port_list.append(port_result)
-
-    def get_fc_port(self, port_list):
-        ports = self.rest_handler.get_all_fcports()
-        if ports is not None:
-            port_entries = ports.get('entries')
-            for port in port_entries:
-                content = port.get('content', {})
-                health_value = content.get('health', {}).get('value')
-                if health_value in UnityStorDriver.HEALTH_OK:
-                    status = constants.StorageStatus.NORMAL
-                else:
-                    status = constants.StorageStatus.ABNORMAL
-                conn_status = status
-                port_result = {
-                    'name': content.get('name'),
-                    'storage_id': self.storage_id,
-                    'native_port_id': content.get('id'),
-                    'location': content.get('slotNumber'),
-                    'connection_status': conn_status,
-                    'health_status': status,
-                    'type': constants.PortType.FC,
-                    'logical_type': '',
-                    'max_speed': int(content.get('currentSpeed')) * units.Gi,
-                    'native_parent_id':
-                        content.get('storageProcessor').get('id'),
-                    'wwn': content.get('wwn')
-                }
-                port_list.append(port_result)
-
-    def list_ports(self, context):
-        try:
-            port_list = []
-            self.get_eth_ports(port_list)
-            self.get_fc_port(port_list)
-            return port_list
-        except Exception as err:
-            err_msg = "Failed to get ports metrics from Unity: %s" % \
-                      (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_disks(self, context):
-        try:
-            disks = self.rest_handler.get_all_disks()
-            disk_list = []
-            if disks is not None:
-                disk_entries = disks.get('entries')
-                for disk in disk_entries:
-                    content = disk.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.StorageStatus.NORMAL
-                    else:
-                        status = constants.StorageStatus.ABNORMAL
-                    disk_result = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_disk_id': content.get('id'),
-                        'serial_number': content.get('emcSerialNumber'),
-                        'manufacturer': content.get('manufacturer'),
-                        'model': content.get('model'),
-                        'firmware': content.get('version'),
-                        'speed': int(content.get('rpm')),
-                        'capacity': int(content.get('size')),
-                        'status': status,
-                        'physical_type': constants.DiskPhysicalType.SAS,
-                        'logical_type': '',
-                        'native_disk_group_id':
-                            content.get('diskGroup').get('id'),
-                        'location': content.get('slotNumber')
-                    }
-                    disk_list.append(disk_result)
-            return disk_list
-
-        except Exception as err:
-            err_msg = "Failed to get disk metrics from Unity: %s" % \
-                      (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_filesystems(self, context):
-        try:
-            files = self.rest_handler.get_all_filesystems()
-            fs_list = []
-            if files is not None:
-                fs_entries = files.get('entries')
-                for file in fs_entries:
-                    content = file.get('content', {})
-                    health_value = content.get('health', {}).get('value')
-                    if health_value in UnityStorDriver.HEALTH_OK:
-                        status = constants.FilesystemStatus.NORMAL
-                    else:
-                        status = constants.FilesystemStatus.FAULTY
-                    fs_type = constants.VolumeType.THICK
-                    if content.get('isThinEnabled') is True:
-                        fs_type = constants.VolumeType.THIN
-                    fs = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_filesystem_id': content.get('id'),
-                        'native_pool_id': content.get('pool').get('id'),
-                        'status': status,
-                        'type': fs_type,
-                        'total_capacity': int(content.get('sizeTotal')),
-                        'used_capacity': int(content.get('sizeAllocated')),
-                        'free_capacity': int(content.get('sizeTotal')) - int(
-                            content.get('sizeAllocated')),
-                        'worm': constants.WORMType.NON_WORM
-                    }
-                    fs_list.append(fs)
-            return fs_list
-        except Exception as err:
-            err_msg = "Failed to get filesystem metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_qtrees(self, context):
-        try:
-            qts = self.rest_handler.get_all_qtrees()
-            qt_list = []
-            if qts is not None:
-                qts_entries = qts.get('entries')
-                for qtree in qts_entries:
-                    content = qtree.get('content', {})
-                    path = '/%s%s' % (content.get('filesystem').get('id'),
-                                      content.get('path'))
-                    qt = {
-                        'name': content.get('id'),
-                        'storage_id': self.storage_id,
-                        'native_qtree_id': content.get('id'),
-                        'native_filesystem_id':
-                            content.get('filesystem').get('id'),
-                        'path': path
-                    }
-                    qt_list.append(qt)
-            return qt_list
-        except Exception as err:
-            err_msg = "Failed to get qtree metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def get_share(self, share_list, protocol):
-        try:
-            if protocol == 'cifs':
-                shares = self.rest_handler.get_all_cifsshares()
-                protocol = constants.ShareProtocol.CIFS
-            else:
-                shares = self.rest_handler.get_all_nfsshares()
-                protocol = constants.ShareProtocol.NFS
-            if shares is not None:
-                filesystems = self.rest_handler.get_all_filesystems()
-                share_entries = shares.get('entries')
-                for share in share_entries:
-                    content = share.get('content', {})
-                    file_entries = filesystems.get('entries')
-                    file_name = ''
-                    for file in file_entries:
-                        file_content = file.get('content', {})
-                        if file_content.get('id') == content.get(
-                                'filesystem', {}).get('id'):
-                            file_name = file_content.get('name')
-                            break
-                    path = '/%s%s' % (file_name, content.get('path'))
-                    fs = {
-                        'name': content.get('name'),
-                        'storage_id': self.storage_id,
-                        'native_share_id': content.get('id'),
-                        'native_filesystem_id':
-                            content.get('filesystem').get('id'),
-                        'path': path,
-                        'protocol': protocol
-                    }
-                    share_list.append(fs)
-        except Exception as err:
-            err_msg = "Failed to get share metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def list_shares(self, context):
-        try:
-            share_list = []
-            self.get_share(share_list, 'cifs')
-            self.get_share(share_list, 'nfs')
-            return share_list
-        except Exception as err:
-            err_msg = "Failed to get shares metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
-
-    def get_tree_quotas(self, quotas_list):
-        quota_configs = self.rest_handler.get_quota_configs()
-        qts = self.rest_handler.get_all_qtrees()
-        if qts is None:
-            return
-        qt_entries = qts.get('entries')
-        conf_entries = quota_configs.get('entries')
-        for quota in qt_entries:
-            capacity_hard_limit = 0
-            capacity_soft_limit = 0
-            file_hard_limit = 0
-            file_soft_limit = 0
-            limit_type = 'block'
-            content = quota.get('content', {})
-            for conf in conf_entries:
-                conf_content = conf.get('content', {})
-                if conf_content.get('id') == content.get(
-                        'quotaConfig').get('id'):
-                    if int(conf_content.get('quotaPolicy')) == 0:
-                        limit_type = 'file'
-                    break
-            if limit_type == 'file':
-                file_hard_limit = content.get('hardLimit')
-                file_soft_limit = content.get('softLimit')
-            else:
-                capacity_hard_limit = content.get('hardLimit')
-                capacity_soft_limit = content.get('softLimit')
-            qt = {
-                "native_quota_id": content.get('id'),
-                "type": constants.QuotaType.TREE,
-                "storage_id": self.storage_id,
-                "native_filesystem_id":
-                    content.get('filesystem').get('id'),
-                "native_qtree_id": content.get('id'),
-                "capacity_hard_limit": capacity_hard_limit,
-                "capacity_soft_limit": capacity_soft_limit,
-                "file_hard_limit": file_hard_limit,
-                "file_soft_limit": file_soft_limit,
-                "used_capacity": int(content.get('sizeUsed'))
+        }
+    ]
+}
+GET_STORAGE_ABNORMAL = {
+    "entries": [
+        {
+            "content": {
+                "id": "0",
+                "health": {
+                    "value": 20,
+                },
+                "name": "CETV3182000026",
+                "model": "Unity 350F",
+                "serialNumber": "CETV3182000026"
             }
-            quotas_list.append(qt)
-
-    def get_user_quotas(self, quotas_list):
-        quota_configs = self.rest_handler.get_quota_configs()
-        user_qts = self.rest_handler.get_all_userquotas()
-        if user_qts is None:
-            return
-        conf_entries = quota_configs.get('entries')
-        user_entries = user_qts.get('entries')
-        for user_quota in user_entries:
-            capacity_hard_limit = 0
-            capacity_soft_limit = 0
-            file_hard_limit = 0
-            file_soft_limit = 0
-            limit_type = 'block'
-            content = user_quota.get('content', {})
-            if content.get('treeQuota'):
-                for conf in conf_entries:
-                    conf_content = conf.get('content', {})
-                    if conf_content.get('treeQuota').get('id')\
-                            == content.get('treeQuota').get('id'):
-                        if int(conf_content.get('quotaPolicy')) == 0:
-                            limit_type = 'file'
-                        break
-            if limit_type == 'file':
-                file_hard_limit = content.get('hardLimit')
-                file_soft_limit = content.get('softLimit')
-            else:
-                capacity_hard_limit = content.get('hardLimit')
-                capacity_soft_limit = content.get('softLimit')
-            qt = {
-                "native_quota_id": content.get('id'),
-                "type": constants.QuotaType.USER,
-                "storage_id": self.storage_id,
-                "native_filesystem_id":
-                    content.get('filesystem').get('id'),
-                "native_qtree_id": content.get('id'),
-                "capacity_hard_limit": capacity_hard_limit,
-                "capacity_soft_limit": capacity_soft_limit,
-                "file_hard_limit": file_hard_limit,
-                "file_soft_limit": file_soft_limit,
-                "used_capacity": int(content.get('sizeUsed'))
+        }
+    ]
+}
+GET_CAPACITY = {
+    "entries": [
+        {
+            "content": {
+                "id": "0",
+                "sizeFree": 2311766147072,
+                "sizeTotal": 8838774259712,
+                "sizeUsed": 6527008112640,
+                "sizeSubscribed": 307567976775680,
+                "totalLogicalSize": 307542206971904
             }
-            quotas_list.append(qt)
+        }
+    ]
+}
+GET_SOFT_VERSION = {
+    "entries": [
+        {
+            "content": {
+                "id": "4.7.1"
+            }
+        }
+    ]
+}
+storage_normal_result = {
+    'free_capacity': 2311766147072,
+    'serial_number': 'CETV3182000026',
+    'subscribed_capacity': 307567976775680,
+    'used_capacity': 6527008112640,
+    'vendor': 'DELL EMC',
+    'location': '',
+    'total_capacity': 8838774259712,
+    'status': 'normal',
+    'name': 'CETV3182000026',
+    'model': 'Unity 350F',
+    'raw_capacity': 8838774259712,
+    'firmware_version': '4.7.1'
+}
+storage_abnormal_result = {
+    'free_capacity': 2311766147072,
+    'serial_number': 'CETV3182000026',
+    'subscribed_capacity': 307567976775680,
+    'used_capacity': 6527008112640,
+    'vendor': 'DELL EMC',
+    'location': '',
+    'total_capacity': 8838774259712,
+    'status': 'abnormal',
+    'name': 'CETV3182000026',
+    'model': 'Unity 350F',
+    'raw_capacity': 8838774259712,
+    'firmware_version': '4.7.1'
+}
+GET_ALL_POOLS = {
+    "entries": [
+        {
+            "content": {
+                "id": "pool_1",
+                "health": {
+                    "value": 7
+                },
+                "name": "pool1",
+                "sizeFree": 2311766147072,
+                "sizeTotal": 8838774259712,
+                "sizeUsed": 6527008112640,
+                "sizeSubscribed": 310896039559168
+            }
+        }
+    ]
+}
+GET_ALL_ABNORMAL_POOLS = {
+    "entries": [
+        {
+            "content": {
+                "id": "pool_1",
+                "health": {
+                    "value": 20
+                },
+                "name": "pool1",
+                "sizeFree": 2311766147072,
+                "sizeTotal": 8838774259712,
+                "sizeUsed": 6527008112640,
+                "sizeSubscribed": 310896039559168
+            }
+        }
+    ]
+}
+pool_result = [
+    {
+        'native_storage_pool_id': 'pool_1',
+        'status': 'normal',
+        'free_capacity': 2311766147072,
+        'name': 'pool1',
+        'storage_type': 'unified',
+        'total_capacity': 8838774259712,
+        'description': None,
+        'subscribed_capacity': 310896039559168,
+        'used_capacity': 6527008112640,
+        'storage_id': '12345'
+    }
+]
+pool_abnormal_result = [
+    {
+        'native_storage_pool_id': 'pool_1',
+        'status': 'abnormal',
+        'free_capacity': 2311766147072,
+        'name': 'pool1',
+        'storage_type': 'unified',
+        'total_capacity': 8838774259712,
+        'description': None,
+        'subscribed_capacity': 310896039559168,
+        'used_capacity': 6527008112640,
+        'storage_id': '12345'
+    }
+]
+GET_ALL_LUNS = {
+    "entries": [
+        {
+            "content": {
+                "id": "sv_1",
+                "type": 2,
+                "health": {
+                    "value": 5
+                },
+                "name": "LUN-00",
+                "sizeTotal": 107374182400,
+                "sizeAllocated": 0,
+                "wwn": "60:06:01:60:0B:00:49:00:BE:CE:6C:5C:56:C1:9D:D2",
+                "pool": {
+                    "id": "pool_1"
+                }
+            }
+        }
+    ]
+}
+GET_ALL_LUNS_NULL = {
+    "entries": []
+}
+volume_result = [
+    {
+        'used_capacity': 0,
+        'free_capacity': 107374182400,
+        'native_storage_pool_id': 'pool_1',
+        'description': None,
+        'native_volume_id': 'sv_1',
+        'total_capacity': 107374182400,
+        'storage_id': '12345',
+        'wwn': '60:06:01:60:0B:00:49:00:BE:CE:6C:5C:56:C1:9D:D2',
+        'type': 'thick',
+        'name': 'LUN-00',
+        'status': 'normal'
+    }
+]
+TRAP_INFO = {
+    "1.3.6.1.2.1.1.3.0": "0",
+    '1.3.6.1.6.3.1.1.4.1.0': '1.3.6.1.4.1.1139.103.1.18.2.0',
+    '1.3.6.1.4.1.1139.103.1.18.1.1': 'eeeeeeeee',
+    '1.3.6.1.4.1.1139.103.1.18.1.3': '14:60bba',
+    '1.3.6.1.4.1.1139.103.1.18.1.4': 'this is test',
+    '1.3.6.1.4.1.1139.103.1.18.1.5': '2020/11/20 14:10:10',
+    '1.3.6.1.4.1.1139.103.1.18.1.2': 'test'
+}
+TRAP_NOT_IN_MAPPPING_INFO = {
+    "1.3.6.1.2.1.1.3.0": "0",
+    '1.3.6.1.6.3.1.1.4.1.0': '1.3.6.1.4.1.1139.103.1.18.2.0',
+    '1.3.6.1.4.1.1139.103.1.18.1.1': 'eeeeeeeee',
+    '1.3.6.1.4.1.1139.103.1.18.1.3': '14:60bba1',
+    '1.3.6.1.4.1.1139.103.1.18.1.4': 'this is test',
+    '1.3.6.1.4.1.1139.103.1.18.1.5': '2020/11/20 14:10:10',
+    '1.3.6.1.4.1.1139.103.1.18.1.2': 'test'
+}
+trap_result = {
+    'alert_id': '14:60bba',
+    'alert_name': 'this is test',
+    'severity': 'Critical',
+    'category': 'Fault',
+    'type': 'EquipmentAlarm',
+    'occur_time': 1605852610000,
+    'description': 'Storage resource allocation from one of the pools has '
+                   'exceed the 85% threshold. Allocate more storage space '
+                   'from the pool to the storage resource.',
+    'resource_type': 'Storage',
+    'location': 'eeeeeeeee',
+    'match_key': '8c6d115258631625b625486f81b09532'
+}
+trap_not_in_mapping_result = {
+    'alert_id': '14:60bba1',
+    'alert_name': 'this is test',
+    'severity': 'Critical',
+    'category': 'Fault',
+    'type': 'EquipmentAlarm',
+    'occur_time': 1605852610000,
+    'description': 'this is test',
+    'resource_type': 'Storage',
+    'location': 'eeeeeeeee',
+    'match_key': '8c6d115258631625b625486f81b09532'
+}
+GET_ALL_ALERTS = {
+    "entries": [
+        {
+            "content": {
+                "id": "alert_31523",
+                "severity": 4,
+                "timestamp": "2020-10-12T09:09:52.609Z",
+                "component": {
+                    "id": "Host_87",
+                    "resource": "host"
+                },
+                "messageId": "14:608fe",
+                "message": "Host hpux11iv2 does not have any initiators",
+                "description": "The host does not have any initiators."
+            }
+        }
+    ]
+}
+GET_ALL_ALERTS_NULL = {
+    "entries": []
+}
+alert_result = [
+    {
+        'severity': 'Warning',
+        'location': 'Host_87',
+        'occur_time': 1602464992000,
+        'type': 'EquipmentAlarm',
+        'alert_name': 'Host hpux11iv2 does not have any initiators',
+        'resource_type': 'Storage',
+        'alert_id': '14:608fe',
+        'description': 'The host does not have any initiators.',
+        'category': 'Fault',
+        'sequence_number': 'alert_31523',
+        'match_key': 'de23e7c25b5a46f029cb2f84f15a4a3a'
+    }
+]
+GET_ALL_CONTROLLERS = {
+    "entries": [
+        {
+            "content": {
+                "id": "spa",
+                "parent": {
+                    "id": "dpe",
+                    "resource": "dpe"
+                },
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "needsReplacement": "false",
+                "isRescueMode": "false",
+                "model": "",
+                "slotNumber": 0,
+                "name": "SP A",
+                "emcPartNumber": "",
+                "emcSerialNumber": "VIRT2102W6CHH8",
+                "manufacturer": "",
+                "vendorPartNumber": "",
+                "vendorSerialNumber": "",
+                "sasExpanderVersion": "",
+                "memorySize": 12288,
+                "parentDpe": {
+                    "id": "dpe"
+                }
+            }
+        }
+    ]
+}
+controller_result = [
+    {
+        'name': 'SP A',
+        'storage_id': '12345',
+        'native_controller_id': 'spa',
+        'status': 'normal',
+        'location': 0,
+        'memory_size': 12884901888
+    }
+]
+GET_ALL_DISKS = {
+    "entries": [
+        {
+            "content": {
+                "id": "disk1",
+                "parent": {
+                    "id": "dpe",
+                    "resource": "dpe"
+                },
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "model": "ddd",
+                "slotNumber": 12,
+                "name": "disk1",
+                "version": "dddd",
+                "emcSerialNumber": "VIRT2102W6CHH8",
+                "manufacturer": "ibm",
+                "vendorPartNumber": "",
+                "vendorSerialNumber": "",
+                "sasExpanderVersion": "",
+                "rpm": 12288,
+                "size": 12121212,
+                "diskGroup": {
+                    "id": "dp1"
+                }
+            }
+        }
+    ]
+}
+disk_result = [
+    {
+        'name': 'disk1',
+        'storage_id': '12345',
+        'native_disk_id': 'disk1',
+        'serial_number': 'VIRT2102W6CHH8',
+        'manufacturer': 'ibm',
+        'model': 'ddd',
+        'firmware': 'dddd',
+        'speed': 12288,
+        'capacity': 12121212,
+        'status': 'normal',
+        'physical_type': 'sas',
+        'logical_type': '',
+        'native_disk_group_id': 'dp1',
+        'location': 12
+    }
+]
+GET_ALL_ETHPORTS = {
+    "entries": [
+        {
+            "content": {
+                "id": "spa_eth0",
+                "speed": 10000,
+                "connectorType": 1,
+                "requestedSpeed": 0,
+                "supportedSpeeds": [
+                    0
+                ],
+                "sfpSupportedSpeeds": [],
+                "sfpSupportedProtocols": [],
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A Ethernet Port 0",
+                "portNumber": 0,
+                "mtu": 1500,
+                "minMtu": 46,
+                "maxMtu": 9000,
+                "bond": False,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:E1:50",
+                "isRSSCapable": False,
+                "isRDMACapable": False,
+                "requestedMtu": 1500,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "spa_eth1",
+                "speed": 10000,
+                "connectorType": 1,
+                "requestedSpeed": 0,
+                "supportedSpeeds": [
+                    0
+                ],
+                "sfpSupportedSpeeds": [],
+                "sfpSupportedProtocols": [],
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A Ethernet Port 1",
+                "portNumber": 1,
+                "mtu": 1500,
+                "minMtu": 46,
+                "maxMtu": 9000,
+                "bond": False,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:E8:4B",
+                "isRSSCapable": False,
+                "isRDMACapable": False,
+                "requestedMtu": 1500,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "spa_eth2",
+                "speed": 10000,
+                "connectorType": 1,
+                "requestedSpeed": 0,
+                "supportedSpeeds": [
+                    0
+                ],
+                "sfpSupportedSpeeds": [],
+                "sfpSupportedProtocols": [],
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A Ethernet Port 2",
+                "portNumber": 2,
+                "mtu": 1500,
+                "minMtu": 46,
+                "maxMtu": 9000,
+                "bond": False,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:11:EF",
+                "isRSSCapable": False,
+                "isRDMACapable": False,
+                "requestedMtu": 1500,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "spa_eth3",
+                "speed": 10000,
+                "connectorType": 1,
+                "requestedSpeed": 0,
+                "supportedSpeeds": [
+                    0
+                ],
+                "sfpSupportedSpeeds": [],
+                "sfpSupportedProtocols": [],
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A Ethernet Port 3",
+                "portNumber": 3,
+                "mtu": 1500,
+                "minMtu": 46,
+                "maxMtu": 9000,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:DB:5D",
+                "requestedMtu": 1500,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "spa_mgmt",
+                "speed": 10000,
+                "connectorType": 1,
+                "requestedSpeed": 0,
+                "supportedSpeeds": [
+                    0
+                ],
+                "sfpSupportedSpeeds": [],
+                "sfpSupportedProtocols": [],
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A Management Port",
+                "portNumber": 0,
+                "mtu": 1500,
+                "minMtu": 0,
+                "maxMtu": 0,
+                "bond": False,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:E5:05",
+                "isRSSCapable": False,
+                "isRDMACapable": False,
+                "requestedMtu": 0,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        }
+    ]
+}
+GET_ALL_IP = {
+    "entries": [
+        {
+            "content": {
+                "id": "1",
+                "netmask": "255.255.255.0",
+                "ipAddress": "192.168.3.111",
+                "ipProtocolVersion": 4,
+                "ipPort": {
+                    "id": "spa_eth1"
+                }
+            }
+        }
+    ]
+}
+GET_ALL_FCPORTS = {
+    "entries": [
+        {
+            "content": {
+                "id": "spa_fc0",
+                "currentSpeed": 10,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_PORT_LINK_UP"
+                    ],
+                    "descriptions": [
+                        "The port is operating normally."
+                    ]
+                },
+                "name": "SP A FC Port 0",
+                "portNumber": 0,
+                "isLinkUp": True,
+                "macAddress": "00:50:56:81:E1:50",
+                "wwn": "fffffffffff",
+                "isRDMACapable": False,
+                "requestedMtu": 1500,
+                "parent": {
+                    "id": "spa",
+                    "resource": "storageProcessor"
+                },
+                "storageProcessor": {
+                    "id": "spa"
+                },
+                "parentStorageProcessor": {
+                    "id": "spa"
+                }
+            }
+        }
+    ]
+}
+port_result = [
+    {
+        'name': 'SP A Ethernet Port 0',
+        'storage_id': '12345',
+        'native_port_id': 'spa_eth0',
+        'location': 'SP A Ethernet Port 0',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'eth',
+        'logical_type': '',
+        'max_speed': 10485760000,
+        'native_parent_id': 'spa',
+        'wwn': '',
+        'mac_address': '00:50:56:81:E1:50',
+        'ipv4': None,
+        'ipv4_mask': None,
+        'ipv6': None,
+        'ipv6_mask': None
+    }, {
+        'name': 'SP A Ethernet Port 1',
+        'storage_id': '12345',
+        'native_port_id': 'spa_eth1',
+        'location': 'SP A Ethernet Port 1',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'eth',
+        'logical_type': '',
+        'max_speed': 10485760000,
+        'native_parent_id': 'spa',
+        'wwn': '',
+        'mac_address': '00:50:56:81:E8:4B',
+        'ipv4': '192.168.3.111',
+        'ipv4_mask': '255.255.255.0',
+        'ipv6': None,
+        'ipv6_mask': None
+    }, {
+        'name': 'SP A Ethernet Port 2',
+        'storage_id': '12345',
+        'native_port_id': 'spa_eth2',
+        'location': 'SP A Ethernet Port 2',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'eth',
+        'logical_type': '',
+        'max_speed': 10485760000,
+        'native_parent_id': 'spa',
+        'wwn': '',
+        'mac_address': '00:50:56:81:11:EF',
+        'ipv4': None,
+        'ipv4_mask': None,
+        'ipv6': None,
+        'ipv6_mask': None
+    }, {
+        'name': 'SP A Ethernet Port 3',
+        'storage_id': '12345',
+        'native_port_id': 'spa_eth3',
+        'location': 'SP A Ethernet Port 3',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'eth',
+        'logical_type': '',
+        'max_speed': 10485760000,
+        'native_parent_id': 'spa',
+        'wwn': '',
+        'mac_address': '00:50:56:81:DB:5D',
+        'ipv4': None,
+        'ipv4_mask': None,
+        'ipv6': None,
+        'ipv6_mask': None
+    }, {
+        'name': 'SP A Management Port',
+        'storage_id': '12345',
+        'native_port_id': 'spa_mgmt',
+        'location': 'SP A Management Port',
+        'connection_status': 'connected',
+        'health_status': 'normal',
+        'type': 'eth',
+        'logical_type': '',
+        'max_speed': 10485760000,
+        'native_parent_id': 'spa',
+        'wwn': '',
+        'mac_address': '00:50:56:81:E5:05',
+        'ipv4': None,
+        'ipv4_mask': None,
+        'ipv6': None,
+        'ipv6_mask': None
+    }, {
+        'name': 'SP A FC Port 0',
+        'storage_id': '12345',
+        'native_port_id': 'spa_fc0',
+        'location': None,
+        'connection_status': 'normal',
+        'health_status': 'normal',
+        'type': 'fc',
+        'logical_type': '',
+        'max_speed': 10737418240,
+        'native_parent_id': 'spa',
+        'wwn': 'fffffffffff'
+    }
+]
+GET_ALL_FILESYSTEMS = {
+    "entries": [
+        {
+            "content": {
+                "id": "fs_1",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "name": "fs1",
+                "sizeTotal": 5368709120,
+                "sizeUsed": 1622450176,
+                "sizeAllocated": 283148288,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_1"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                },
+                "cifsShare": [
+                    {
+                        "id": "SMBShare_2"
+                    }
+                ],
+                "nfsShare": [
+                    {
+                        "id": "NFSShare_2"
+                    }
+                ]
+            }
+        },
+        {
+            "content": {
+                "id": "fs_3",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "name": "ddd",
+                "sizeTotal": 107374182400,
+                "sizeUsed": 1620303872,
+                "sizeAllocated": 283140096,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_3"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "fs_5",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "name": "fs_home",
+                "sizeTotal": 10737418240,
+                "sizeUsed": 1622458368,
+                "sizeAllocated": 283156480,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_5"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "fs_16",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "name": "fs_boga",
+                "sizeTotal": 5368709120,
+                "sizeUsed": 1622450176,
+                "sizeAllocated": 283148288,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_16"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                },
+                "cifsShare": [
+                    {
+                        "id": "SMBShare_14"
+                    }
+                ],
+                "nfsShare": [
+                    {
+                        "id": "NFSShare_14"
+                    }
+                ]
+            }
+        },
+        {
+            "content": {
+                "id": "fs_20",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally"
+                    ]
+                },
+                "name": "fs2",
+                "sizeTotal": 5368709120,
+                "sizeUsed": 1622450176,
+                "sizeAllocated": 283148288,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_20"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                },
+                "cifsShare": [
+                    {
+                        "id": "SMBShare_18"
+                    }
+                ],
+                "nfsShare": [
+                    {
+                        "id": "NFSShare_18"
+                    }
+                ]
+            }
+        },
+        {
+            "content": {
+                "id": "fs_22",
+                "type": 1,
+                "flrVersion": 0,
+                "supportedProtocols": 2,
+                "health": {
+                    "value": 5,
+                    "descriptionIds": [
+                        "ALRT_COMPONENT_OK"
+                    ],
+                    "descriptions": [
+                        "The component is operating normally."
+                    ]
+                },
+                "name": "FS_MULTI1",
+                "sizeTotal": 107374182400,
+                "sizeUsed": 1620303872,
+                "sizeAllocated": 283140096,
+                "isThinEnabled": True,
+                "storageResource": {
+                    "id": "res_22"
+                },
+                "pool": {
+                    "id": "pool_1"
+                },
+                "nasServer": {
+                    "id": "nas_1"
+                },
+                "nfsShare": [
+                    {
+                        "id": "NFSShare_19"
+                    }
+                ]
+            }
+        }
+    ]
+}
+filesystem_result = [
+    {
+        'name': 'fs1',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_1',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 5368709120,
+        'used_capacity': 283148288,
+        'free_capacity': 5085560832,
+        'worm': 'non_worm'
+    }, {
+        'name': 'ddd',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_3',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 107374182400,
+        'used_capacity': 283140096,
+        'free_capacity': 107091042304,
+        'worm': 'non_worm'
+    }, {
+        'name': 'fs_home',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_5',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 10737418240,
+        'used_capacity': 283156480,
+        'free_capacity': 10454261760,
+        'worm': 'non_worm'
+    }, {
+        'name': 'fs_boga',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_16',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 5368709120,
+        'used_capacity': 283148288,
+        'free_capacity': 5085560832,
+        'worm': 'non_worm'
+    }, {
+        'name': 'fs2',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_20',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 5368709120,
+        'used_capacity': 283148288,
+        'free_capacity': 5085560832,
+        'worm': 'non_worm'
+    }, {
+        'name': 'FS_MULTI1',
+        'storage_id': '12345',
+        'native_filesystem_id': 'fs_22',
+        'native_pool_id': 'pool_1',
+        'status': 'normal',
+        'type': 'thin',
+        'total_capacity': 107374182400,
+        'used_capacity': 283140096,
+        'free_capacity': 107091042304,
+        'worm': 'non_worm'
+    }
+]
+GET_ALL_QTREE = {
+    "entries": [
+        {
+            "content": {
+                "id": "qtree_1",
+                "hardLimit": 1000,
+                "softLimit": 1110,
+                "sizeUsed": 20000000,
+                "path": "/",
+                "filesystem": {
+                    "id": "filesystem_1"
+                },
+                "quotaConfig": {
+                    "id": "quotaConfig_1"
+                }
+            }
+        }
+    ]
+}
+qtree_result = [
+    {
+        'name': 'qtree_1',
+        'storage_id': '12345',
+        'native_qtree_id': 'qtree_1',
+        'native_filesystem_id': 'filesystem_1',
+        'path': '/filesystem_1/'
+    }
+]
+GET_ALL_CIFSSHARE = {
+    "entries": [
+        {
+            "content": {
+                "id": "SMBShare_2",
+                "type": 1,
+                "name": "fs1",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_1"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "SMBShare_14",
+                "type": 1,
+                "name": "boga",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_16"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "SMBShare_18",
+                "type": 1,
+                "name": "fs2",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_20"
+                }
+            }
+        }
+    ]
+}
+GET_ALL_NFSSHARE = {
+    "entries": [
+        {
+            "content": {
+                "id": "NFSShare_2",
+                "type": 1,
+                "role": 0,
+                "name": "fs1",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_1"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "NFSShare_14",
+                "type": 1,
+                "role": 0,
+                "name": "boga",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_16"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "NFSShare_18",
+                "type": 1,
+                "role": 0,
+                "name": "fs2",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_20"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "NFSShare_19",
+                "type": 1,
+                "role": 0,
+                "name": "FS_MULTI1",
+                "path": "/",
+                "filesystem": {
+                    "id": "fs_22"
+                }
+            }
+        }
+    ]
+}
+share_result = [
+    {
+        'name': 'fs1',
+        'storage_id': '12345',
+        'native_share_id': 'SMBShare_2',
+        'native_filesystem_id': 'fs_1',
+        'path': '/fs1/',
+        'protocol': 'cifs'
+    }, {
+        'name': 'boga',
+        'storage_id': '12345',
+        'native_share_id': 'SMBShare_14',
+        'native_filesystem_id': 'fs_16',
+        'path': '/fs_boga/',
+        'protocol': 'cifs'
+    }, {
+        'name': 'fs2',
+        'storage_id': '12345',
+        'native_share_id': 'SMBShare_18',
+        'native_filesystem_id': 'fs_20',
+        'path': '/fs2/',
+        'protocol': 'cifs'
+    }, {
+        'name': 'fs1',
+        'storage_id': '12345',
+        'native_share_id': 'NFSShare_2',
+        'native_filesystem_id': 'fs_1',
+        'path': '/fs1/',
+        'protocol': 'nfs'
+    }, {
+        'name': 'boga',
+        'storage_id': '12345',
+        'native_share_id': 'NFSShare_14',
+        'native_filesystem_id': 'fs_16',
+        'path': '/fs_boga/',
+        'protocol': 'nfs'
+    }, {
+        'name': 'fs2',
+        'storage_id': '12345',
+        'native_share_id': 'NFSShare_18',
+        'native_filesystem_id': 'fs_20',
+        'path': '/fs2/',
+        'protocol': 'nfs'
+    }, {
+        'name': 'FS_MULTI1',
+        'storage_id': '12345',
+        'native_share_id': 'NFSShare_19',
+        'native_filesystem_id': 'fs_22',
+        'path': '/FS_MULTI1/',
+        'protocol': 'nfs'
+    }
+]
+GET_ALL_QUOTACONFIG = {
+    "entries": [
+        {
+            "content": {
+                "id": "quotaConfig_1",
+                "isAccessDenyEnabled": True,
+                "quotaPolicy": 0,
+                "isUserQuotaEnabled": True,
+                "filesystem": {
+                    "id": "filesystem_1"
+                },
+                "treeQuota": {
+                    "id": "qtree_1"
+                }
+            }
+        }
+    ]
+}
+GET_ALL_USERQUOTA = {
+    "entries": [
+        {
+            "content": {
+                "id": "user_1",
+                "hardLimit": 1000,
+                "softLimit": 1110,
+                "sizeUsed": 20000000,
+                "path": "/",
+                "filesystem": {
+                    "id": "filesystem_1"
+                },
+                "treeQuota": {
+                    "id": "qtree_1"
+                }
+            }
+        },
+        {
+            "content": {
+                "id": "user_2",
+                "hardLimit": 1000,
+                "softLimit": 1110,
+                "sizeUsed": 20000000,
+                "path": "/",
+                "filesystem": {
+                    "id": "filesystem_1"
+                },
+                "treeQuota": None
+            }
+        }
+    ]
+}
+quota_result = [
+    {
+        'native_quota_id': 'qtree_1',
+        'type': 'tree',
+        'storage_id': '12345',
+        'native_filesystem_id': 'filesystem_1',
+        'native_qtree_id': 'qtree_1',
+        'capacity_hard_limit': 0,
+        'capacity_soft_limit': 0,
+        'file_hard_limit': 1000,
+        'file_soft_limit': 1110,
+        'used_capacity': 20000000
+    }, {
+        'native_quota_id': 'user_1',
+        'type': 'user',
+        'storage_id': '12345',
+        'native_filesystem_id': 'filesystem_1',
+        'native_qtree_id': 'user_1',
+        'capacity_hard_limit': 0,
+        'capacity_soft_limit': 0,
+        'file_hard_limit': 1000,
+        'file_soft_limit': 1110,
+        'used_capacity': 20000000
+    }, {
+        'native_quota_id': 'user_2',
+        'type': 'user',
+        'storage_id': '12345',
+        'native_filesystem_id': 'filesystem_1',
+        'native_qtree_id': 'user_2',
+        'capacity_hard_limit': 1000,
+        'capacity_soft_limit': 1110,
+        'file_hard_limit': 0,
+        'file_soft_limit': 0,
+        'used_capacity': 20000000
+    }
+]
 
-    def list_quotas(self, context):
-        try:
-            quotas_list = []
-            self.get_tree_quotas(quotas_list)
-            self.get_user_quotas(quotas_list)
-            return quotas_list
-        except Exception as err:
-            err_msg = "Failed to get quotas metrics from Unity: %s"\
-                      % (six.text_type(err))
-            raise exception.InvalidResults(err_msg)
 
-    def add_trap_config(self, context, trap_config):
-        pass
+class TestUNITYStorDriver(TestCase):
 
-    def remove_trap_config(self, context, trap_config):
-        pass
+    @mock.patch.object(RestHandler, 'get_all_pools')
+    def test_list_storage_pools(self, mock_pool):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_pool.return_value = GET_ALL_POOLS
+        pool = UnityStorDriver(**ACCESS_INFO).list_storage_pools(context)
+        self.assertDictEqual(pool[0], pool_result[0])
+        mock_pool.return_value = GET_ALL_ABNORMAL_POOLS
+        pool = UnityStorDriver(**ACCESS_INFO).list_storage_pools(context)
+        self.assertDictEqual(pool[0], pool_abnormal_result[0])
 
-    @staticmethod
-    def parse_alert(context, alert):
-        return AlertHandler.parse_alert(context, alert)
+    @mock.patch.object(RestHandler, 'get_storage')
+    @mock.patch.object(RestHandler, 'get_capacity')
+    @mock.patch.object(RestHandler, 'get_soft_version')
+    def test_get_storage(self, mock_version, mock_capa, mock_base):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_version.return_value = GET_SOFT_VERSION
+        mock_capa.return_value = GET_CAPACITY
+        mock_base.return_value = GET_STORAGE_ABNORMAL
+        storage = UnityStorDriver(**ACCESS_INFO).get_storage(context)
+        self.assertDictEqual(storage, storage_abnormal_result)
+        mock_base.return_value = GET_STORAGE_NORMAL
+        storage = UnityStorDriver(**ACCESS_INFO).get_storage(context)
+        self.assertDictEqual(storage, storage_normal_result)
 
-    def clear_alert(self, context, alert):
-        return self.rest_handler.remove_alert(alert)
+    @mock.patch.object(RestHandler, 'get_all_luns')
+    def test_list_volumes(self, mock_lun):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_lun.side_effect = [GET_ALL_LUNS, GET_ALL_LUNS_NULL]
+        volume = UnityStorDriver(**ACCESS_INFO).list_volumes(context)
+        self.assertDictEqual(volume[0], volume_result[0])
 
-    @staticmethod
-    def get_access_url():
-        return 'https://{ip}'
+    def test_parse_alert(self):
+        RestHandler.login = mock.Mock(return_value=None)
+        trap = UnityStorDriver(**ACCESS_INFO).parse_alert(context, TRAP_INFO)
+        trap['occur_time'] = int(1605852610000)
+        self.assertEqual(trap, trap_result)
+        trap = UnityStorDriver(**ACCESS_INFO).parse_alert(
+            context, TRAP_NOT_IN_MAPPPING_INFO)
+        trap['occur_time'] = int(1605852610000)
+        self.assertEqual(trap, trap_not_in_mapping_result)
+
+    @mock.patch.object(RestHandler, 'remove_alert')
+    def test_clear_alert(self, mock_remove):
+        RestHandler.login = mock.Mock(return_value=None)
+        alert_id = 101
+        UnityStorDriver(**ACCESS_INFO).clear_alert(context, alert_id)
+        self.assertEqual(mock_remove.call_count, 1)
+
+    @mock.patch.object(RestHandler, 'get_all_alerts')
+    def test_list_alerts(self, mock_alert):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_alert.side_effect = [GET_ALL_ALERTS, GET_ALL_ALERTS_NULL]
+        alert = UnityStorDriver(**ACCESS_INFO).list_alerts(context)
+        alert_result[0]['occur_time'] = alert[0]['occur_time']
+        self.assertEqual(alert[0], alert_result[0])
+
+    @mock.patch.object(RestHandler, 'call_with_token')
+    def test_call_and_login(self, mock_token):
+        with self.assertRaises(Exception) as exc:
+            mock_token.return_value = mock.MagicMock(status_code=401,
+                                                     text='Unauthorized')
+            UnityStorDriver(**ACCESS_INFO).rest_handler.login()
+        self.assertEqual('Invalid username or password.', str(exc.exception))
+        with self.assertRaises(Exception) as exc:
+            mock_token.return_value = mock.MagicMock(status_code=401,
+                                                     text='Forbidden')
+            UnityStorDriver(**ACCESS_INFO).rest_handler.login()
+        self.assertEqual('Invalid ip or port.', str(exc.exception))
+        with self.assertRaises(Exception) as exc:
+            mock_token.return_value = mock.MagicMock(status_code=503)
+            UnityStorDriver(**ACCESS_INFO).rest_handler.call('')
+        self.assertIn('Exception from Storage Backend', str(exc.exception))
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_token.return_value = mock.MagicMock(status_code=401)
+        UnityStorDriver(**ACCESS_INFO).rest_handler.call('')
+
+    @mock.patch.object(RestHandler, 'call')
+    def test_get_rest_info(self, mock_rest):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_rest.return_value = mock.MagicMock(status_code=200)
+        UnityStorDriver(**ACCESS_INFO).rest_handler.get_rest_info('')
+        self.assertEqual(mock_rest.call_count, 1)
+
+    @mock.patch.object(RestHandler, 'get_all_controllers')
+    def test_list_controllers(self, mock_controller):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_controller.return_value = GET_ALL_CONTROLLERS
+        controller = UnityStorDriver(**ACCESS_INFO).list_controllers(context)
+        self.assertEqual(controller, controller_result)
+
+    @mock.patch.object(RestHandler, 'get_all_disks')
+    def test_list_disks(self, mock_disk):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_disk.return_value = GET_ALL_DISKS
+        disk = UnityStorDriver(**ACCESS_INFO).list_disks(context)
+        self.assertEqual(disk, disk_result)
+
+    @mock.patch.object(RestHandler, 'get_all_ethports')
+    @mock.patch.object(RestHandler, 'get_port_interface')
+    @mock.patch.object(RestHandler, 'get_all_fcports')
+    def test_list_ports(self, mock_fc, mock_ip, mock_eth):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_eth.return_value = GET_ALL_ETHPORTS
+        mock_ip.return_value = GET_ALL_IP
+        mock_fc.return_value = GET_ALL_FCPORTS
+        port = UnityStorDriver(**ACCESS_INFO).list_ports(context)
+        self.assertEqual(port, port_result)
+
+    @mock.patch.object(RestHandler, 'get_all_filesystems')
+    def test_list_filesystems(self, mock_filesystem):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_filesystem.return_value = GET_ALL_FILESYSTEMS
+        file = UnityStorDriver(**ACCESS_INFO).list_filesystems(context)
+        self.assertEqual(file, filesystem_result)
+
+    @mock.patch.object(RestHandler, 'get_all_qtrees')
+    def test_list_qtrees(self, mock_qtree):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_qtree.return_value = GET_ALL_QTREE
+        qtree = UnityStorDriver(**ACCESS_INFO).list_qtrees(context)
+        self.assertEqual(qtree, qtree_result)
+
+    @mock.patch.object(RestHandler, 'get_all_nfsshares')
+    @mock.patch.object(RestHandler, 'get_all_cifsshares')
+    @mock.patch.object(RestHandler, 'get_all_filesystems')
+    def test_list_shares(self, mock_file, mock_cifs, mock_nfs):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_cifs.return_value = GET_ALL_CIFSSHARE
+        mock_file.return_value = GET_ALL_FILESYSTEMS
+        mock_nfs.return_value = GET_ALL_NFSSHARE
+        mock_file.return_value = GET_ALL_FILESYSTEMS
+        share = UnityStorDriver(**ACCESS_INFO).list_shares(context)
+        self.assertEqual(share, share_result)
+
+    @mock.patch.object(RestHandler, 'get_all_qtrees')
+    @mock.patch.object(RestHandler, 'get_all_userquotas')
+    @mock.patch.object(RestHandler, 'get_quota_configs')
+    def test_list_quotas(self, mock_config, mock_user, mock_qtree):
+        RestHandler.login = mock.Mock(return_value=None)
+        mock_config.return_value = GET_ALL_QUOTACONFIG
+        mock_user.return_value = GET_ALL_USERQUOTA
+        mock_qtree.return_value = GET_ALL_QTREE
+        quota = UnityStorDriver(**ACCESS_INFO).list_quotas(context)
+        self.assertEqual(quota, quota_result)
